@@ -262,7 +262,7 @@ export function ImageTools() {
                         Save
                       </button>
                     </div>
-                    <p className="text-[12px] text-white/30 mt-2 leading-relaxed">Kept in this browser session only. Requests send X-Fal-Store-IO: 0, so fal.ai does not store your prompts or images in its request history.</p>
+                    <p className="text-[12px] text-white/30 mt-2 leading-relaxed">Kept in this browser session only. Requests send X-Fal-Store-IO: 0, so fal.ai does not store your prompts or images in its request history, and disable the safety checker (fal may still check accounts it has not authorized to disable it).</p>
                   </div>
                 )}
               </>

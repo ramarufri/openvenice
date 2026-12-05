@@ -2,6 +2,8 @@ export type ModelType = 'text' | 'image' | 'audio' | 'tts' | 'video' | 'music' |
 
 export interface ImageConstraints {
   promptCharacterLimit?: number
+  maxInputImages?: number
+  combineImages?: boolean
   aspectRatios?: string[]
   defaultAspectRatio?: string
   resolutions?: string[]
@@ -168,6 +170,12 @@ export interface ImageEditRequest {
   prompt: string
   modelId?: string
   aspect_ratio?: string
+}
+
+export interface ImageMultiEditRequest {
+  images: string[]
+  prompt: string
+  modelId?: string
 }
 
 export interface ImageUpscaleRequest {

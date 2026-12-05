@@ -1,12 +1,14 @@
 import { useState, useRef } from 'react'
 import { useAuthStore } from '../../stores/auth-store'
-import { useImageEdit, useImageUpscale, useBackgroundRemove } from '../../hooks/use-image-tools'
+import { useImageEdit, useImageMultiEdit, useImageUpscale, useBackgroundRemove } from '../../hooks/use-image-tools'
+import { useModels } from '../../hooks/use-models'
+import type { ImageConstraints } from '../../types/venice'
 import { useBlobUrl } from '../../hooks/use-blob-url'
 import { Select } from '../ui/select'
 import { Label, TextArea, PrimaryButton, ErrorText, EmptyState } from '../ui/shared'
 import { cn } from '../../lib/utils'
 import { toast } from '../../stores/toast-store'
-import { processImageFile } from '../../lib/image-file'
+import { processImageFiles } from '../../lib/image-file'
 
 type Tool = 'edit' | 'upscale' | 'remove-bg'
 
@@ -27,8 +29,7 @@ const EDIT_MODELS = [
 export function ImageTools() {
   const apiKey = useAuthStore((s) => s.apiKey)
   const [tool, setTool] = useState<Tool>('edit')
-  const [imageData, setImageData] = useState<string | null>(null)
-  const [imageName, setImageName] = useState('')
+  const [images, setImages] = useState<Array<{ data: string; name: string }>>([])
   const [resultUrl, setResultBlob, resetResult] = useBlobUrl()
   const fileRef = useRef<HTMLInputElement>(null)
 
@@ -43,15 +44,47 @@ export function ImageTools() {
   const [enhancePrompt, setEnhancePrompt] = useState('')
 
   const editMutation = useImageEdit()
+  const multiEditMutation = useImageMultiEdit()
   const upscaleMutation = useImageUpscale()
   const bgRemoveMutation = useBackgroundRemove()
 
-  // Auto-compress/resize before sending: raw phone photos inlined as data
-  // URLs were rejected by the API with HTTP 422. The edit/upscale APIs take
-  // a single image, so this stays single-image — but any size is accepted.
-  const handleFileSelect = async (file: File) => {
-    setImageData(await processImageFile(file))
-    setImageName(file.name)
+  // Per-model limits for multi-image edits, from the live inpaint catalog:
+  // maxInputImages is the cap; when it is absent the Venice docs put the
+  // cap at 3, or 1 when combineImages is false.
+  const { data: inpaintModels } = useModels('inpaint')
+  const editModelInfo = inpaintModels?.find(
+    (m) => m.id === editModel || (editModel === 'qwen-edit' && m.id === 'qwen-edit-uncensored'),
+  )
+  const editConstraints = editModelInfo?.model_spec?.constraints as ImageConstraints | undefined
+  const maxImages = editConstraints?.maxInputImages ?? (editConstraints?.combineImages === false ? 1 : 3)
+  const promptLimit = editConstraints?.promptCharacterLimit
+  const imageData = images[0]?.data ?? null
+
+  // Multiple images can be picked at once (the file input carries the
+  // `multiple` attribute — without it the picker only ever returns one
+  // file) and more can be added afterwards. Every image is auto-compressed
+  // / resized by processImageFiles, so large photos do not make the API
+  // reject the request with HTTP 422.
+  const handleFiles = async (files: FileList | File[] | null) => {
+    if (!files || files.length === 0) return
+    const imageFiles = Array.from(files).filter((f) => f.type.startsWith('image/'))
+    if (imageFiles.length === 0) return
+    const dataUrls = await processImageFiles(imageFiles)
+    const room = Math.max(0, maxImages - images.length)
+    if (room === 0) {
+      toast.info(`This model accepts up to ${maxImages} images`, 'Remove one to add another.')
+      return
+    }
+    if (dataUrls.length > room) {
+      toast.info(`Only the first ${room} were added`, `This model accepts up to ${maxImages} images at once.`)
+    }
+    const added = dataUrls.slice(0, room).map((data, i) => ({ data, name: imageFiles[i].name }))
+    setImages((prev) => [...prev, ...added])
+    resetResult()
+  }
+
+  const removeImage = (index: number) => {
+    setImages((prev) => prev.filter((_, i) => i !== index))
     resetResult()
   }
 
@@ -63,7 +96,12 @@ export function ImageTools() {
       onError: (err: unknown) => toast.fromError(err, 'Image tool failed'),
     }
     if (tool === 'edit') {
-      editMutation.mutate({ image: imageData, prompt: editPrompt.trim(), modelId: editModel }, opts)
+      if (images.length > 1) {
+        // Several images: first is the base image, the rest are references.
+        multiEditMutation.mutate({ images: images.map((i) => i.data), prompt: editPrompt.trim(), modelId: editModel }, opts)
+      } else {
+        editMutation.mutate({ image: imageData, prompt: editPrompt.trim(), modelId: editModel }, opts)
+      }
     } else if (tool === 'upscale') {
       upscaleMutation.mutate(
         { image: imageData, scale, enhance, enhanceCreativity: enhance ? enhanceCreativity : undefined, enhancePrompt: enhance && enhancePrompt.trim() ? enhancePrompt.trim() : undefined },
@@ -74,8 +112,8 @@ export function ImageTools() {
     }
   }
 
-  const isLoading = editMutation.isPending || upscaleMutation.isPending || bgRemoveMutation.isPending
-  const error = editMutation.error || upscaleMutation.error || bgRemoveMutation.error
+  const isLoading = editMutation.isPending || multiEditMutation.isPending || upscaleMutation.isPending || bgRemoveMutation.isPending
+  const error = editMutation.error || multiEditMutation.error || upscaleMutation.error || bgRemoveMutation.error
 
   const downloadResult = () => {
     if (!resultUrl) return
@@ -100,29 +138,57 @@ export function ImageTools() {
           ))}
         </div>
 
-        {/* Image upload */}
-        <div>
-          <Label>Source image</Label>
-          {imageData ? (
-            <div className="relative group">
-              <img src={imageData} alt="Source" className="w-full rounded-lg border border-white/[0.06]" />
+        {/* Image upload — multiple selection, drag & drop, add-more */}
+        <div
+          onDragOver={(e) => { e.preventDefault(); e.stopPropagation() }}
+          onDrop={(e) => { e.preventDefault(); e.stopPropagation(); void handleFiles(e.dataTransfer.files) }}
+        >
+          <Label hint={tool === 'edit' ? `${images.length}/${maxImages} images` : undefined}>
+            {tool === 'edit' ? 'Source images' : 'Source image'}
+          </Label>
+          <input ref={fileRef} type="file" accept="image/*" multiple className="hidden" onChange={(e) => { void handleFiles(e.target.files); e.target.value = '' }} />
+          {images.length > 0 ? (
+            <>
+              <div className="grid grid-cols-2 gap-2">
+                {images.map((img, i) => (
+                  <div key={i} className="relative group">
+                    <img src={img.data} alt={`Source ${i + 1}`} className="w-full h-28 object-cover rounded-lg border border-white/[0.06]" />
+                    {tool === 'edit' && images.length > 1 && i === 0 && (
+                      <span className="absolute bottom-1.5 left-1.5 px-1.5 py-0.5 bg-black/70 rounded text-[10px] font-medium text-white/85">Base</span>
+                    )}
+                    <button
+                      onClick={() => removeImage(i)}
+                      aria-label={`Remove image ${i + 1}`}
+                      className="absolute top-1.5 right-1.5 p-1 bg-black/60 rounded-md text-white/60 hover:text-white opacity-0 group-hover:opacity-100 focus-visible:opacity-100 transition-all focus-visible:outline focus-visible:outline-1 focus-visible:outline-white/40"
+                    >
+                      <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round"><line x1="18" y1="6" x2="6" y2="18" /><line x1="6" y1="6" x2="18" y2="18" /></svg>
+                    </button>
+                    <span className="text-[11px] text-white/25 mt-1 block truncate">{img.name}</span>
+                  </div>
+                ))}
+              </div>
               <button
-                onClick={() => { setImageData(null); setImageName(''); resetResult() }}
-                aria-label="Remove image"
-                className="absolute top-1.5 right-1.5 p-1 bg-black/60 rounded-md text-white/60 hover:text-white opacity-0 group-hover:opacity-100 focus-visible:opacity-100 transition-all focus-visible:outline focus-visible:outline-1 focus-visible:outline-white/40"
+                type="button"
+                onClick={() => fileRef.current?.click()}
+                className="w-full mt-2 border border-dashed border-white/[0.08] hover:border-white/[0.15] rounded-lg py-3 text-center transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-white/30 focus-visible:outline-offset-2"
               >
-                <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round"><line x1="18" y1="6" x2="6" y2="18" /><line x1="6" y1="6" x2="18" y2="18" /></svg>
+                <p className="text-[13px] text-white/40">Add more images</p>
               </button>
-              <span className="text-[13px] text-white/15 mt-1 block truncate">{imageName}</span>
-            </div>
+              {tool === 'edit' && images.length > 1 && (
+                <p className="text-[12px] text-white/30 mt-2 leading-relaxed">The first image is the base; the rest are references for the edit.</p>
+              )}
+              {tool !== 'edit' && images.length > 1 && (
+                <p className="text-[12px] text-white/30 mt-2 leading-relaxed">This tool uses the first image only.</p>
+              )}
+            </>
           ) : (
             <button
               type="button"
               onClick={() => fileRef.current?.click()}
               className="w-full border border-dashed border-white/[0.08] hover:border-white/[0.15] rounded-lg py-8 text-center transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-white/30 focus-visible:outline-offset-2"
             >
-              <input ref={fileRef} type="file" accept="image/*" className="hidden" onChange={(e) => { if (e.target.files?.[0]) void handleFileSelect(e.target.files[0]); e.target.value = '' }} />
-              <p className="text-[14px] text-white/40">Click to upload image</p>
+              <p className="text-[14px] text-white/40">Click to upload images</p>
+              <p className="text-[12px] text-white/25 mt-1">You can select several at once, or drop them here</p>
             </button>
           )}
         </div>
@@ -130,7 +196,7 @@ export function ImageTools() {
         {/* Tool-specific controls */}
         {tool === 'edit' && (
           <>
-            <div><Label>Edit prompt</Label><TextArea value={editPrompt} onChange={setEditPrompt} placeholder="Change the background to a sunset beach..." rows={3} /></div>
+            <div><Label hint={promptLimit ? `max ${promptLimit.toLocaleString()}` : undefined}>Edit prompt</Label><TextArea value={editPrompt} onChange={setEditPrompt} placeholder="Change the background to a sunset beach..." rows={3} maxLength={promptLimit} /></div>
             <div><Label>Model</Label><Select value={editModel} onChange={setEditModel} options={EDIT_MODELS} searchable /></div>
           </>
         )}
@@ -176,10 +242,10 @@ export function ImageTools() {
 
         <PrimaryButton
           onClick={handleProcess}
-          disabled={!imageData || !apiKey || isLoading || (tool === 'edit' && !editPrompt.trim())}
+          disabled={images.length === 0 || !apiKey || isLoading || (tool === 'edit' && !editPrompt.trim())}
           loading={isLoading}
         >
-          {tool === 'edit' ? 'Edit Image' : tool === 'upscale' ? 'Upscale Image' : 'Remove Background'}
+          {tool === 'edit' ? (images.length > 1 ? 'Combine & Edit Images' : 'Edit Image') : tool === 'upscale' ? 'Upscale Image' : 'Remove Background'}
         </PrimaryButton>
         {error && <ErrorText>{error.message}</ErrorText>}
       </div>

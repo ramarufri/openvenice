@@ -44,10 +44,41 @@ async function parseError(res: Response): Promise<VeniceAPIError> {
   let code: string | undefined
   let suggestedPrompt: string | undefined
   try {
-    const err = (await res.json()) as VeniceError
-    message = err.error?.message ?? message
-    code = err.error?.code
-    suggestedPrompt = err.error?.suggested_prompt
+    // Venice error bodies are not one shape: `error` can be a string or an
+    // object, and validation failures may arrive as FastAPI-style `detail`
+    // or as `details`/`issues`. Previously anything that was not
+    // error.message collapsed to a bare "HTTP 422", hiding the actual
+    // reason (content policy, image too large, prompt too long, …).
+    const err = (await res.json()) as VeniceError & {
+      detail?: unknown
+      details?: unknown
+      issues?: Array<{ message?: string } | string>
+    }
+    if (typeof err.error === 'string') {
+      message = err.error
+    } else if (err.error) {
+      message = err.error.message ?? message
+      code = err.error.code
+      suggestedPrompt = err.error.suggested_prompt
+    }
+    if (message === `HTTP ${res.status}`) {
+      if (typeof err.detail === 'string') {
+        message = err.detail
+      } else if (Array.isArray(err.detail)) {
+        const parts = err.detail
+          .map((d) => (d && typeof d === 'object' && 'msg' in d ? String((d as { msg: unknown }).msg) : String(d)))
+          .filter(Boolean)
+        if (parts.length) message = parts.join('; ')
+      } else if (typeof err.details === 'string') {
+        message = err.details
+      } else if (Array.isArray(err.issues) && err.issues.length) {
+        const parts = err.issues
+          .map((i) => (typeof i === 'string' ? i : i?.message))
+          .filter(Boolean)
+        if (parts.length) message = parts.join('; ')
+      }
+    }
+    if (suggestedPrompt) message = `${message} Suggested prompt: ${suggestedPrompt}`
   } catch {
     /* keep default */
   }

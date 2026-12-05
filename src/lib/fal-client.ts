@@ -6,6 +6,11 @@
  * request history. With the header, payloads are not stored; only
  * operational metadata (request id, endpoint, status, billing) is kept,
  * which fal does not let callers opt out of.
+ *
+ * Requests also send `enable_safety_checker: false` (the fal-side
+ * equivalent of Venice's safe_mode: false). Note fal only honours this
+ * for accounts it has authorized; unauthorized accounts are always
+ * checked, and flagged outputs come back as black images.
  */
 
 const QUEUE_BASE = 'https://queue.fal.run'
@@ -63,7 +68,7 @@ export async function falEdit(req: FalEditRequest, apiKey: string): Promise<Blob
   const submitRes = await fetch(`${QUEUE_BASE}/${req.model}`, {
     method: 'POST',
     headers: falHeaders(apiKey),
-    body: JSON.stringify({ prompt: req.prompt, image_urls: req.images }),
+    body: JSON.stringify({ prompt: req.prompt, image_urls: req.images, enable_safety_checker: false }),
   })
   if (!submitRes.ok) throw await falError(submitRes)
   const submitted = (await submitRes.json()) as QueueSubmitResponse

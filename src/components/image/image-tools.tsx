@@ -1,6 +1,7 @@
 import { useState, useRef } from 'react'
 import { useAuthStore } from '../../stores/auth-store'
 import { useImageEdit, useImageMultiEdit, useImageUpscale, useBackgroundRemove } from '../../hooks/use-image-tools'
+import { useFalImageEdit } from '../../hooks/use-fal'
 import { useModels } from '../../hooks/use-models'
 import type { ImageConstraints } from '../../types/venice'
 import { useBlobUrl } from '../../hooks/use-blob-url'
@@ -26,8 +27,21 @@ const EDIT_MODELS = [
   { value: 'seedream-v5-lite-edit', label: 'Seedream V5 Lite Edit' },
 ]
 
+// fal.ai edit models (Qwen family): a different provider than Venice, for
+// when Venice's content layer rejects a prompt. All take image_urls
+// (data URIs work) with up to 3 input images.
+const FAL_EDIT_MODELS = [
+  { value: 'fal-ai/qwen-image-edit-2509', label: 'Qwen Image Edit 2509' },
+  { value: 'fal-ai/qwen-image-edit-2511', label: 'Qwen Image Edit 2511' },
+  { value: 'alibaba/qwen-image-3/edit', label: 'Qwen Image 3 Edit' },
+]
+const FAL_MAX_IMAGES = 3
+
 export function ImageTools() {
   const apiKey = useAuthStore((s) => s.apiKey)
+  const falApiKey = useAuthStore((s) => s.falApiKey)
+  const setFalApiKey = useAuthStore((s) => s.setFalApiKey)
+  const clearFalApiKey = useAuthStore((s) => s.clearFalApiKey)
   const [tool, setTool] = useState<Tool>('edit')
   const [images, setImages] = useState<Array<{ data: string; name: string }>>([])
   const [resultUrl, setResultBlob, resetResult] = useBlobUrl()
@@ -36,6 +50,10 @@ export function ImageTools() {
   // Edit state
   const [editPrompt, setEditPrompt] = useState('')
   const [editModel, setEditModel] = useState('qwen-edit')
+  const [provider, setProvider] = useState<'venice' | 'fal'>('venice')
+  const [falModel, setFalModel] = useState(FAL_EDIT_MODELS[0].value)
+  const [falKeyInput, setFalKeyInput] = useState('')
+  const isFal = provider === 'fal'
 
   // Upscale state
   const [scale, setScale] = useState(2)
@@ -45,6 +63,7 @@ export function ImageTools() {
 
   const editMutation = useImageEdit()
   const multiEditMutation = useImageMultiEdit()
+  const falMutation = useFalImageEdit()
   const upscaleMutation = useImageUpscale()
   const bgRemoveMutation = useBackgroundRemove()
 
@@ -68,8 +87,8 @@ export function ImageTools() {
         ? catalogOptions
         : [{ value: 'qwen-edit', label: 'Qwen Edit' }, ...catalogOptions])
     : EDIT_MODELS
-  const maxImages = editConstraints?.maxInputImages ?? (editConstraints?.combineImages === false ? 1 : 3)
-  const promptLimit = editConstraints?.promptCharacterLimit
+  const maxImages = isFal ? FAL_MAX_IMAGES : (editConstraints?.maxInputImages ?? (editConstraints?.combineImages === false ? 1 : 3))
+  const promptLimit = isFal ? undefined : editConstraints?.promptCharacterLimit
   const imageData = images[0]?.data ?? null
 
   // Multiple images can be picked at once (the file input carries the
@@ -107,7 +126,9 @@ export function ImageTools() {
       onSuccess: (blob: Blob) => setResultBlob(blob),
       onError: (err: unknown) => toast.fromError(err, 'Image tool failed'),
     }
-    if (tool === 'edit') {
+    if (tool === 'edit' && isFal) {
+      falMutation.mutate({ model: falModel, prompt: editPrompt.trim(), images: images.map((i) => i.data) }, opts)
+    } else if (tool === 'edit') {
       if (images.length > 1) {
         // Several images: first is the base image, the rest are references.
         multiEditMutation.mutate({ images: images.map((i) => i.data), prompt: editPrompt.trim(), modelId: editModel }, opts)
@@ -124,14 +145,14 @@ export function ImageTools() {
     }
   }
 
-  const isLoading = editMutation.isPending || multiEditMutation.isPending || upscaleMutation.isPending || bgRemoveMutation.isPending
-  const error = editMutation.error || multiEditMutation.error || upscaleMutation.error || bgRemoveMutation.error
+  const isLoading = editMutation.isPending || multiEditMutation.isPending || falMutation.isPending || upscaleMutation.isPending || bgRemoveMutation.isPending
+  const error = editMutation.error || multiEditMutation.error || falMutation.error || upscaleMutation.error || bgRemoveMutation.error
 
   const downloadResult = () => {
     if (!resultUrl) return
     const a = document.createElement('a')
     a.href = resultUrl
-    a.download = `venice-${tool}-result.png`
+    a.download = `${isFal ? 'fal' : 'venice'}-${tool}-result.png`
     a.click()
   }
 
@@ -209,7 +230,45 @@ export function ImageTools() {
         {tool === 'edit' && (
           <>
             <div><Label hint={promptLimit ? `max ${promptLimit.toLocaleString()}` : undefined}>Edit prompt</Label><TextArea value={editPrompt} onChange={setEditPrompt} placeholder="Change the background to a sunset beach..." rows={3} maxLength={promptLimit} /></div>
-            <div><Label hint={editModelOptions.length > EDIT_MODELS.length ? `${editModelOptions.length} models` : undefined}>Model</Label><Select value={editModel} onChange={setEditModel} options={editModelOptions} searchable /></div>
+            <div>
+              <Label>Provider</Label>
+              <Select value={provider} onChange={(v) => setProvider(v as 'venice' | 'fal')} options={[{ value: 'venice', label: 'Venice' }, { value: 'fal', label: 'fal.ai' }]} />
+            </div>
+            {isFal ? (
+              <>
+                <div><Label>Model</Label><Select value={falModel} onChange={setFalModel} options={FAL_EDIT_MODELS} searchable /></div>
+                {falApiKey ? (
+                  <div className="flex items-center justify-between">
+                    <span className="text-[12px] text-white/35">fal.ai key saved for this session</span>
+                    <button onClick={clearFalApiKey} className="text-[12px] text-white/45 hover:text-rose-300 transition-colors">Remove</button>
+                  </div>
+                ) : (
+                  <div>
+                    <Label>fal.ai API key</Label>
+                    <div className="flex gap-2">
+                      <input
+                        type="password"
+                        value={falKeyInput}
+                        onChange={(e) => setFalKeyInput(e.target.value)}
+                        placeholder="Paste your fal.ai key"
+                        aria-label="fal.ai API key"
+                        className="flex-1 min-w-0 bg-white/[0.04] border border-white/[0.06] rounded-md px-2.5 py-1.5 text-[13px] text-white/85 outline-none focus:border-white/[0.2] placeholder:text-white/30"
+                      />
+                      <button
+                        onClick={() => { if (falKeyInput.trim()) { setFalApiKey(falKeyInput.trim()); setFalKeyInput('') } }}
+                        disabled={!falKeyInput.trim()}
+                        className="px-3 py-1.5 text-[13px] font-medium rounded-md bg-white text-black disabled:opacity-40"
+                      >
+                        Save
+                      </button>
+                    </div>
+                    <p className="text-[12px] text-white/30 mt-2 leading-relaxed">Kept in this browser session only. Requests send X-Fal-Store-IO: 0, so fal.ai does not store your prompts or images in its request history.</p>
+                  </div>
+                )}
+              </>
+            ) : (
+              <div><Label hint={editModelOptions.length > EDIT_MODELS.length ? `${editModelOptions.length} models` : undefined}>Model</Label><Select value={editModel} onChange={setEditModel} options={editModelOptions} searchable /></div>
+            )}
           </>
         )}
 
@@ -254,7 +313,7 @@ export function ImageTools() {
 
         <PrimaryButton
           onClick={handleProcess}
-          disabled={images.length === 0 || !apiKey || isLoading || (tool === 'edit' && !editPrompt.trim())}
+          disabled={images.length === 0 || (tool === 'edit' && isFal ? !falApiKey : !apiKey) || isLoading || (tool === 'edit' && !editPrompt.trim())}
           loading={isLoading}
         >
           {tool === 'edit' ? (images.length > 1 ? 'Combine & Edit Images' : 'Edit Image') : tool === 'upscale' ? 'Upscale Image' : 'Remove Background'}

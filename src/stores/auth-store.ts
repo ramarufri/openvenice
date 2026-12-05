@@ -1,6 +1,7 @@
 import { create } from 'zustand'
 
 const SESSION_KEY = 'venice-auth'
+const FAL_SESSION_KEY = 'fal-auth'
 const ENCRYPTED_KEY = 'venice-auth-enc'
 const PBKDF2_ITERATIONS = 250_000
 
@@ -16,6 +17,9 @@ interface AuthState {
   setApiKey: (key: string, remember?: { passphrase: string }) => Promise<void>
   unlock: (passphrase: string) => Promise<boolean>
   clearApiKey: () => void
+  falApiKey: string | null
+  setFalApiKey: (key: string) => void
+  clearFalApiKey: () => void
 }
 
 const b64encode = (buf: ArrayBuffer): string =>
@@ -129,5 +133,20 @@ export const useAuthStore = create<AuthState>()((set) => ({
     sessionStorage.removeItem(SESSION_KEY)
     localStorage.removeItem(ENCRYPTED_KEY)
     set({ apiKey: null, hasEncrypted: false })
+  },
+
+  // fal.ai key for the alternative Edit provider. Session-only, like the
+  // Venice key without a passphrase: it never leaves the browser and is
+  // gone when the tab session ends.
+  falApiKey: (() => { try { return sessionStorage.getItem(FAL_SESSION_KEY) } catch { return null } })(),
+
+  setFalApiKey: (key) => {
+    try { sessionStorage.setItem(FAL_SESSION_KEY, key) } catch { /* noop */ }
+    set({ falApiKey: key })
+  },
+
+  clearFalApiKey: () => {
+    try { sessionStorage.removeItem(FAL_SESSION_KEY) } catch { /* noop */ }
+    set({ falApiKey: null })
   },
 }))

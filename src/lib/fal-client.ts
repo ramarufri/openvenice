@@ -15,7 +15,12 @@
 
 const QUEUE_BASE = 'https://queue.fal.run'
 const POLL_INTERVAL_MS = 2500
-const POLL_TIMEOUT_MS = 240_000
+// fal's queue waits for a free runner (scaling new ones up when busy)
+// and auto-retries a failed run up to 10 times, all without the status
+// leaving IN_QUEUE / IN_PROGRESS — so the wait can legitimately run
+// well past a few minutes. 15 minutes is a compromise with keeping a
+// phone browser tab open.
+const POLL_TIMEOUT_MS = 900_000
 
 export interface FalEditRequest {
   /** fal model id, e.g. 'fal-ai/qwen-image-edit-2509' */
@@ -74,15 +79,31 @@ export async function falEdit(req: FalEditRequest, apiKey: string): Promise<Blob
   const submitted = (await submitRes.json()) as QueueSubmitResponse
 
   const deadline = Date.now() + POLL_TIMEOUT_MS
+  let lastStatus = 'IN_QUEUE'
+  let queuePosition: number | undefined
   for (;;) {
     const statusRes = await fetch(submitted.status_url, { headers: falHeaders(apiKey) })
     if (!statusRes.ok) throw await falError(statusRes)
-    const status = (await statusRes.json()) as { status?: string }
-    if (status.status === 'COMPLETED') break
-    if (status.status === 'FAILED' || status.status === 'ERROR') {
-      throw new Error('fal.ai reported that the edit failed')
+    const status = (await statusRes.json()) as {
+      status?: string
+      queue_position?: number
+      error?: string
     }
-    if (Date.now() > deadline) throw new Error('fal.ai edit timed out')
+    if (status.status) lastStatus = status.status
+    if (typeof status.queue_position === 'number') queuePosition = status.queue_position
+    if (status.status === 'COMPLETED') {
+      // A failed or cancelled job also ends as COMPLETED; fal puts the
+      // reason in `error` (the result endpoint would reject as well,
+      // but this message is the clearer one).
+      if (status.error) throw new Error(status.error)
+      break
+    }
+    if (Date.now() > deadline) {
+      const where = lastStatus === 'IN_QUEUE' && queuePosition !== undefined
+        ? `still queued, position ${queuePosition}`
+        : `last status ${lastStatus}`
+      throw new Error(`fal.ai edit timed out after 15 minutes (${where})`)
+    }
     await sleep(POLL_INTERVAL_MS)
   }
 

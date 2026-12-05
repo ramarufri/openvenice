@@ -56,6 +56,18 @@ export function ImageTools() {
     (m) => m.id === editModel || (editModel === 'qwen-edit' && m.id === 'qwen-edit-uncensored'),
   )
   const editConstraints = editModelInfo?.model_spec?.constraints as ImageConstraints | undefined
+  // Offer every edit model Venice currently serves, not just the
+  // hard-coded shortlist: content policies vary by model/provider, so a
+  // wider choice matters when a prompt is rejected on one model. The
+  // hard-coded list stays as the fallback while the catalog loads or if
+  // it cannot be fetched. 'qwen-edit' is an alias that is not in the
+  // catalog, so keep it selectable while it is the current choice.
+  const catalogOptions = inpaintModels?.map((m) => ({ value: m.id, label: m.model_spec?.name ?? m.id }))
+  const editModelOptions = catalogOptions && catalogOptions.length > 0
+    ? (catalogOptions.some((o) => o.value === editModel)
+        ? catalogOptions
+        : [{ value: 'qwen-edit', label: 'Qwen Edit' }, ...catalogOptions])
+    : EDIT_MODELS
   const maxImages = editConstraints?.maxInputImages ?? (editConstraints?.combineImages === false ? 1 : 3)
   const promptLimit = editConstraints?.promptCharacterLimit
   const imageData = images[0]?.data ?? null
@@ -197,7 +209,7 @@ export function ImageTools() {
         {tool === 'edit' && (
           <>
             <div><Label hint={promptLimit ? `max ${promptLimit.toLocaleString()}` : undefined}>Edit prompt</Label><TextArea value={editPrompt} onChange={setEditPrompt} placeholder="Change the background to a sunset beach..." rows={3} maxLength={promptLimit} /></div>
-            <div><Label>Model</Label><Select value={editModel} onChange={setEditModel} options={EDIT_MODELS} searchable /></div>
+            <div><Label hint={editModelOptions.length > EDIT_MODELS.length ? `${editModelOptions.length} models` : undefined}>Model</Label><Select value={editModel} onChange={setEditModel} options={editModelOptions} searchable /></div>
           </>
         )}
 

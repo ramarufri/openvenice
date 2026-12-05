@@ -74,14 +74,27 @@ export function Sidebar({ mobileOpen, onMobileClose }: Props) {
   const setActiveConversation = useChatStore((s) => s.setActiveConversation)
   const createConversation = useChatStore((s) => s.createConversation)
   const deleteConversation = useChatStore((s) => s.deleteConversation)
+  const clearConversations = useChatStore((s) => s.clearConversations)
   const selectedModel = useSettingsStore((s) => s.selectedModels.chat)
   const [search, setSearch] = useState('')
+  const [confirmClearAll, setConfirmClearAll] = useState(false)
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase()
     if (!q) return conversations
     return conversations.filter((c) => c.title.toLowerCase().includes(q))
   }, [conversations, search])
+
+  const handleClearAll = () => {
+    const snapshot = conversations
+    const activeId = activeConversationId
+    clearConversations()
+    setConfirmClearAll(false)
+    toast.error('All conversations deleted', `${snapshot.length} conversation${snapshot.length === 1 ? '' : 's'}`, {
+      label: 'Undo',
+      onClick: () => useChatStore.setState({ conversations: snapshot, activeConversationId: activeId }),
+    })
+  }
 
   const handleDelete = (conv: Conversation) => {
     deleteConversation(conv.id)
@@ -170,6 +183,25 @@ export function Sidebar({ mobileOpen, onMobileClose }: Props) {
         <div className="flex flex-col flex-1 min-h-0 mt-1 border-t border-white/[0.04]">
           <div className="flex items-center justify-between px-3 pt-3 pb-1.5">
             <span className="text-[10.5px] font-semibold text-white/40 uppercase tracking-[0.1em]">History</span>
+            <div className="flex items-center gap-1">
+            {conversations.length > 0 && (confirmClearAll ? (
+              <button
+                onClick={handleClearAll}
+                aria-label="Confirm delete all conversations"
+                className="text-rose-300 hover:text-rose-200 px-1.5 py-1 text-[11px] font-semibold rounded-md"
+              >
+                Delete all?
+              </button>
+            ) : (
+              <button
+                onClick={() => { setConfirmClearAll(true); setTimeout(() => setConfirmClearAll(false), 2500) }}
+                aria-label="Delete all conversations"
+                title="Delete all history"
+                className="text-white/55 hover:text-rose-300 transition-colors p-1 rounded-md hover:bg-white/[0.05] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--color-accent)]"
+              >
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M3 6h18" /><path d="M19 6v14a2 2 0 01-2 2H7a2 2 0 01-2-2V6" /><path d="M8 6V4a2 2 0 012-2h4a2 2 0 012 2v2" /><line x1="10" y1="11" x2="10" y2="17" /><line x1="14" y1="11" x2="14" y2="17" /></svg>
+              </button>
+            ))}
             <button
               onClick={() => createConversation(selectedModel || 'qwen3-next-80b')}
               aria-label="New chat"
@@ -178,6 +210,7 @@ export function Sidebar({ mobileOpen, onMobileClose }: Props) {
             >
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"><line x1="12" y1="5" x2="12" y2="19" /><line x1="5" y1="12" x2="19" y2="12" /></svg>
             </button>
+            </div>
           </div>
           {conversations.length > 5 && (
             <div className="px-3 pb-2">

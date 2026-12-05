@@ -176,6 +176,7 @@ export interface ImageMultiEditRequest {
   images: string[]
   prompt: string
   modelId?: string
+  safe_mode?: boolean
 }
 
 export interface ImageUpscaleRequest {

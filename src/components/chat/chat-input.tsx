@@ -1,5 +1,6 @@
 import { useState, useRef, useEffect } from 'react'
 import { cn } from '../../lib/utils'
+import { processImageFiles } from '../../lib/image-file'
 
 interface ChatInputProps {
   onSend: (message: string, images?: string[]) => void
@@ -26,13 +27,14 @@ export function ChatInput({ onSend, onStop, isStreaming, disabled }: ChatInputPr
     if (textareaRef.current) textareaRef.current.style.height = 'auto'
   }
 
-  const handleImageUpload = (files: FileList | null) => {
-    if (!files) return
-    Array.from(files).forEach((file) => {
-      const reader = new FileReader()
-      reader.onload = () => setImages((prev) => [...prev, reader.result as string])
-      reader.readAsDataURL(file)
-    })
+  // Any number of images can be attached at once (picker, drag & drop or
+  // paste). Each one is auto-compressed/resized by processImageFiles, so
+  // large photos no longer make the API reject the request with HTTP 422
+  // and there is no size limit to hit.
+  const handleImageUpload = async (files: FileList | File[] | null) => {
+    if (!files || files.length === 0) return
+    const dataUrls = await processImageFiles(files)
+    if (dataUrls.length > 0) setImages((prev) => [...prev, ...dataUrls])
   }
 
   return (
@@ -73,18 +75,15 @@ export function ChatInput({ onSend, onStop, isStreaming, disabled }: ChatInputPr
               if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); handleSubmit() }
             }}
             onPaste={(e) => {
-              const items = e.clipboardData?.items
-              if (!items) return
-              for (const item of items) {
-                if (item.type.startsWith('image/')) {
-                  const file = item.getAsFile()
-                  if (file) {
-                    const reader = new FileReader()
-                    reader.onload = () => setImages((prev) => [...prev, reader.result as string])
-                    reader.readAsDataURL(file)
-                  }
-                }
-              }
+              // clipboardData.files carries every pasted image at once;
+              // fall back to items for browsers that only expose those.
+              const pasted = e.clipboardData?.files && e.clipboardData.files.length > 0
+                ? Array.from(e.clipboardData.files)
+                : Array.from(e.clipboardData?.items ?? [])
+                    .filter((item) => item.type.startsWith('image/'))
+                    .map((item) => item.getAsFile())
+                    .filter((f): f is File => f !== null)
+              if (pasted.length > 0) void handleImageUpload(pasted)
             }}
             placeholder={disabled ? 'Connect an API key to start…' : dragOver ? 'Drop image to attach' : 'Ask anything — Enter to send, Shift+Enter for newline'}
             rows={1}
@@ -94,13 +93,13 @@ export function ChatInput({ onSend, onStop, isStreaming, disabled }: ChatInputPr
           />
           <div className="flex items-center justify-between px-3 pb-2.5">
             <div className="flex items-center gap-1">
-              <input ref={fileRef} type="file" accept="image/*" multiple className="hidden" onChange={(e) => handleImageUpload(e.target.files)} />
+              <input ref={fileRef} type="file" accept="image/*" multiple className="hidden" onChange={(e) => { void handleImageUpload(e.target.files); e.target.value = '' }} />
               <button
                 onClick={() => fileRef.current?.click()}
                 disabled={disabled}
                 aria-label="Attach image"
                 className="flex items-center gap-1.5 px-2 py-1.5 text-white/50 hover:text-white text-[13px] transition-colors rounded-lg hover:bg-white/[0.05] disabled:opacity-40 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--color-accent)]"
-                title="Attach image (or drag/paste)"
+                title="Attach images (or drag/paste)"
               >
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
                   <path d="M21.44 11.05l-9.19 9.19a6 6 0 01-8.49-8.49l9.19-9.19a4 4 0 015.66 5.66l-9.2 9.19a2 2 0 01-2.83-2.83l8.49-8.48" />

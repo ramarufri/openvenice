@@ -7,6 +7,7 @@ import { Label, TextArea, PrimaryButton, PillGroup, ErrorText } from '../ui/shar
 import { GenerationView } from '../ui/generation-view'
 import { cn } from '../../lib/utils'
 import type { VideoQueueRequest, VideoConstraints } from '../../types/venice'
+import { processImageFile } from '../../lib/image-file'
 
 export function VideoView() {
   const apiKey = useAuthStore((s) => s.apiKey)
@@ -70,13 +71,11 @@ export function VideoView() {
     [groups],
   )
 
-  const handleImageUpload = (file: File) => {
-    const reader = new FileReader()
-    reader.onload = () => {
-      setImageUrl(reader.result as string)
-      setImageName(file.name)
-    }
-    reader.readAsDataURL(file)
+  // Auto-compress/resize like the other image uploads, so a large
+  // reference photo does not make the API reject the request (HTTP 422).
+  const handleImageUpload = async (file: File) => {
+    setImageUrl(await processImageFile(file))
+    setImageName(file.name)
   }
 
   const handleGenerate = () => {
@@ -182,7 +181,7 @@ export function VideoView() {
                 onClick={() => fileRef.current?.click()}
                 className="border border-dashed border-white/[0.08] hover:border-white/[0.15] rounded-lg py-5 text-center cursor-pointer transition-colors"
               >
-                <input ref={fileRef} type="file" accept="image/*" className="hidden" onChange={(e) => { if (e.target.files?.[0]) handleImageUpload(e.target.files[0]) }} />
+                <input ref={fileRef} type="file" accept="image/*" className="hidden" onChange={(e) => { if (e.target.files?.[0]) void handleImageUpload(e.target.files[0]); e.target.value = '' }} />
                 <p className="text-[14px] text-white/15">Click to add image</p>
               </div>
             )}

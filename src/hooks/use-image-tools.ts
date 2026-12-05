@@ -15,9 +15,11 @@ export function useImageEdit() {
 export function useImageMultiEdit() {
   return useMutation({
     // /image/multi-edit validates its JSON body strictly (unknown fields
-    // are rejected), so send exactly the documented fields — no safe_mode.
+    // are rejected), so stick to documented fields. safe_mode IS one of
+    // them: send false explicitly, like /image/edit does — when omitted,
+    // the API key's safeMode setting decides and older keys default to on.
     mutationFn: (req: ImageMultiEditRequest) =>
-      veniceBlob('/image/multi-edit', { images: req.images, prompt: req.prompt, modelId: req.modelId }),
+      veniceBlob('/image/multi-edit', { images: req.images, prompt: req.prompt, modelId: req.modelId, safe_mode: false }),
   })
 }
 

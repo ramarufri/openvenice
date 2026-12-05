@@ -6,6 +6,7 @@ import { Select } from '../ui/select'
 import { Label, TextArea, PrimaryButton, ErrorText, EmptyState } from '../ui/shared'
 import { cn } from '../../lib/utils'
 import { toast } from '../../stores/toast-store'
+import { processImageFile } from '../../lib/image-file'
 
 type Tool = 'edit' | 'upscale' | 'remove-bg'
 
@@ -45,14 +46,13 @@ export function ImageTools() {
   const upscaleMutation = useImageUpscale()
   const bgRemoveMutation = useBackgroundRemove()
 
-  const handleFileSelect = (file: File) => {
-    const reader = new FileReader()
-    reader.onload = () => {
-      setImageData(reader.result as string)
-      setImageName(file.name)
-      resetResult()
-    }
-    reader.readAsDataURL(file)
+  // Auto-compress/resize before sending: raw phone photos inlined as data
+  // URLs were rejected by the API with HTTP 422. The edit/upscale APIs take
+  // a single image, so this stays single-image — but any size is accepted.
+  const handleFileSelect = async (file: File) => {
+    setImageData(await processImageFile(file))
+    setImageName(file.name)
+    resetResult()
   }
 
   const handleProcess = () => {
@@ -121,7 +121,7 @@ export function ImageTools() {
               onClick={() => fileRef.current?.click()}
               className="w-full border border-dashed border-white/[0.08] hover:border-white/[0.15] rounded-lg py-8 text-center transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-white/30 focus-visible:outline-offset-2"
             >
-              <input ref={fileRef} type="file" accept="image/*" className="hidden" onChange={(e) => { if (e.target.files?.[0]) handleFileSelect(e.target.files[0]) }} />
+              <input ref={fileRef} type="file" accept="image/*" className="hidden" onChange={(e) => { if (e.target.files?.[0]) void handleFileSelect(e.target.files[0]); e.target.value = '' }} />
               <p className="text-[14px] text-white/40">Click to upload image</p>
             </button>
           )}

@@ -17,6 +17,10 @@
  *
  * The loop stops when the review passes or the attempt budget is used
  * up. Every attempt costs one edit call, so the budget is small.
+ *
+ * Every attempt is reviewed (including the last one), and the result
+ * that is returned is the HIGHEST-SCORED attempt — not necessarily the
+ * last one, since a corrected re-edit can also get worse.
  */
 import { venice, veniceBlob } from './venice-client'
 import { falEdit } from './fal-client'
@@ -28,6 +32,8 @@ export type AgentEvent =
   | { type: 'editing'; attempt: number }
   | { type: 'evaluating'; attempt: number }
   | { type: 'verdict'; attempt: number; score: number; pass: boolean; issues: string[] }
+  | { type: 'reviewFailed'; attempt: number }
+  | { type: 'best'; attempt: number; score: number }
 
 export interface AgentEditParams {
   /** Chat model id used as the agent brain (must be vision-capable). */
@@ -224,7 +230,9 @@ function blobToDataUrl(blob: Blob): Promise<string> {
  * Runs the refine → edit → review → correct loop and resolves with the
  * best (last) result. Intermediate results are reported via onResult.
  */
-export async function runAgentEdit(params: AgentEditParams): Promise<{ blob: Blob; attempts: number }> {
+export async function runAgentEdit(
+  params: AgentEditParams,
+): Promise<{ blob: Blob; attempts: number; bestAttempt: number; bestScore: number }> {
   const { maxAttempts, signal, onEvent, onResult } = params
   const passScore = params.passScore ?? PASS_SCORE
 
@@ -232,26 +240,44 @@ export async function runAgentEdit(params: AgentEditParams): Promise<{ blob: Blo
   onEvent?.({ type: 'refining', attempt: 1 })
   let prompt = await refinePrompt(params)
 
-  let lastBlob: Blob | null = null
+  // Every attempt is kept with its review score; the winner at the end
+  // is the best score, not the last attempt. An attempt whose review
+  // failed keeps score -1, so it only wins when nothing was reviewed.
+  const candidates: Array<{ attempt: number; blob: Blob; score: number }> = []
   let attemptsUsed = 0
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     attemptsUsed = attempt
     throwIfAborted(signal)
     onEvent?.({ type: 'prompt', attempt, prompt })
     onEvent?.({ type: 'editing', attempt })
-    lastBlob = await executeEdit(params, prompt)
-    onResult?.(lastBlob)
-    if (attempt >= maxAttempts) break
+    const blob = await executeEdit(params, prompt)
+    onResult?.(blob)
 
     throwIfAborted(signal)
     onEvent?.({ type: 'evaluating', attempt })
-    const resultDataUrl = await blobToDataUrl(lastBlob)
-    const verdict = await evaluateEdit(params, prompt, resultDataUrl)
-    onEvent?.({ type: 'verdict', attempt, score: verdict.score, pass: verdict.pass, issues: verdict.issues })
-    if (verdict.pass || verdict.score >= passScore) break
-    if (!verdict.nextPrompt) break
-    prompt = verdict.nextPrompt
+    let verdict: Verdict | null = null
+    try {
+      const resultDataUrl = await blobToDataUrl(blob)
+      verdict = await evaluateEdit(params, prompt, resultDataUrl)
+    } catch {
+      onEvent?.({ type: 'reviewFailed', attempt })
+    }
+    if (verdict) {
+      onEvent?.({ type: 'verdict', attempt, score: verdict.score, pass: verdict.pass, issues: verdict.issues })
+      candidates.push({ attempt, blob, score: verdict.score })
+      if (verdict.pass || verdict.score >= passScore) break
+      if (attempt >= maxAttempts || !verdict.nextPrompt) break
+      prompt = verdict.nextPrompt
+    } else {
+      candidates.push({ attempt, blob, score: -1 })
+      break
+    }
   }
-  if (!lastBlob) throw new Error('The agent produced no image')
-  return { blob: lastBlob, attempts: attemptsUsed }
+  if (candidates.length === 0) throw new Error('The agent produced no image')
+  const best = candidates.reduce((a, b) => (b.score > a.score ? b : a))
+  onEvent?.({ type: 'best', attempt: best.attempt, score: best.score })
+  // Show the winning attempt as the final result, even when a later
+  // attempt scored worse and is what the preview currently shows.
+  onResult?.(best.blob)
+  return { blob: best.blob, attempts: attemptsUsed, bestAttempt: best.attempt, bestScore: best.score }
 }

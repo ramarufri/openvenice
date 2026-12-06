@@ -152,6 +152,8 @@ export function ImageTools() {
       case 'verdict': return e.pass || e.score >= 85
         ? `Attempt ${e.attempt}: score ${Math.round(e.score)}/100 — passed`
         : `Attempt ${e.attempt}: score ${Math.round(e.score)}/100 — ${e.issues.length > 0 ? e.issues.join('; ') : 'needs another pass'}`
+      case 'reviewFailed': return `Attempt ${e.attempt}: the review failed — keeping the best result so far`
+      case 'best': return e.score >= 0 ? `Best result: attempt ${e.attempt} (score ${Math.round(e.score)}/100)` : 'Best result: the only attempt (unscored)'
       default: return null
     }
   }
@@ -168,7 +170,7 @@ export function ImageTools() {
     const ac = new AbortController()
     agentAbortRef.current = ac
     try {
-      const { attempts } = await runAgentEdit({
+      const { attempts, bestAttempt, bestScore } = await runAgentEdit({
         agentModel,
         userPrompt: editPrompt.trim(),
         images: images.map((i) => i.data),
@@ -185,7 +187,9 @@ export function ImageTools() {
         },
         onResult: (blob) => setResultBlob(blob),
       })
-      setAgentLog((prev) => [...prev, `Done — final result from attempt ${attempts}.`])
+      setAgentLog((prev) => [...prev, bestScore >= 0
+        ? `Done — showing attempt ${bestAttempt} (score ${Math.round(bestScore)}/100), the best of ${attempts}.`
+        : `Done — final result from attempt ${attempts}.`])
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
         setAgentLog((prev) => [...prev, 'Stopped.'])

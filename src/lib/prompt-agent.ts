@@ -1,0 +1,257 @@
+/**
+ * Agentic prompt refinement for image editing.
+ *
+ * Instead of sending the user's prompt to the edit model verbatim, a
+ * chat model acts as the agent brain:
+ *
+ *   1. Refine — it rewrites the request into a precise edit prompt
+ *      (what changes, what must stay untouched), looking at the source
+ *      images when it is vision-capable.
+ *   2. Edit — the chosen edit provider (Venice or fal.ai) runs.
+ *   3. Review — the chat model compares the result against the
+ *      original request and the source image, and scores it.
+ *   4. Correct — if the review fails, the model writes a corrected,
+ *      standalone prompt and the edit runs again FROM THE ORIGINAL
+ *      images (never chained off the previous result, which would
+ *      compound artefacts and drift).
+ *
+ * The loop stops when the review passes or the attempt budget is used
+ * up. Every attempt costs one edit call, so the budget is small.
+ */
+import { venice, veniceBlob } from './venice-client'
+import { falEdit } from './fal-client'
+import type { ChatCompletionResponse, ChatMessage, ContentPart } from '../types/venice'
+
+export type AgentEvent =
+  | { type: 'refining'; attempt: number }
+  | { type: 'prompt'; attempt: number; prompt: string }
+  | { type: 'editing'; attempt: number }
+  | { type: 'evaluating'; attempt: number }
+  | { type: 'verdict'; attempt: number; score: number; pass: boolean; issues: string[] }
+
+export interface AgentEditParams {
+  /** Chat model id used as the agent brain (must be vision-capable). */
+  agentModel: string
+  userPrompt: string
+  /** Source images as data URLs; the first is the base image. */
+  images: string[]
+  provider: 'venice' | 'fal'
+  veniceEditModel?: string
+  falModel?: string
+  falApiKey?: string
+  /** Total edit attempts allowed, including the first. */
+  maxAttempts: number
+  /** Review score (0-100) at or above which the loop stops. */
+  passScore?: number
+  /** Edit model's prompt character limit, when known. */
+  promptLimit?: number
+  signal?: AbortSignal
+  onEvent?: (event: AgentEvent) => void
+  /** Called with each attempt's result so the UI can preview progress. */
+  onResult?: (blob: Blob) => void
+}
+
+const PASS_SCORE = 85
+
+function throwIfAborted(signal?: AbortSignal) {
+  if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
+}
+
+async function chatText(model: string, messages: ChatMessage[], signal: AbortSignal | undefined, maxTokens: number): Promise<string> {
+  const res = await venice<ChatCompletionResponse>('/chat/completions', {
+    method: 'POST',
+    body: JSON.stringify({
+      model,
+      messages,
+      stream: false,
+      temperature: 0.3,
+      max_tokens: maxTokens,
+      venice_parameters: { include_venice_system_prompt: false },
+    }),
+    signal,
+  })
+  const text = res.choices?.[0]?.message?.content?.trim()
+  if (!text) throw new Error('The agent model returned no text. Pick a different agent model.')
+  return text
+}
+
+/** Models sometimes wrap the prompt in quotes or a code fence — strip that. */
+function cleanPrompt(text: string): string {
+  let out = text.trim()
+  const fence = out.match(/^```[a-z]*\n([\s\S]*?)\n?```$/i)
+  if (fence) out = fence[1].trim()
+  if (out.length > 1 && out.startsWith('"') && out.endsWith('"')) out = out.slice(1, -1).trim()
+  return out
+}
+
+function clampPrompt(prompt: string, limit?: number): string {
+  if (!limit || prompt.length <= limit) return prompt
+  return prompt.slice(0, limit).trim()
+}
+
+async function refinePrompt(params: AgentEditParams): Promise<string> {
+  const { agentModel, userPrompt, images, promptLimit, signal } = params
+  const parts: ContentPart[] = [
+    {
+      type: 'text',
+      text: [
+        `Edit request from the user: "${userPrompt}"`,
+        images.length > 1
+          ? `The user supplied ${images.length} images: the first is the base image to edit, the rest are references.`
+          : 'The user supplied one image to edit.',
+        'Write the final edit prompt now.',
+      ].join('\n'),
+    },
+    ...images.map((url) => ({ type: 'image_url' as const, image_url: { url } })),
+  ]
+  const text = await chatText(
+    agentModel,
+    [
+      {
+        role: 'system',
+        content: [
+          'You are an expert prompt engineer for AI image editing.',
+          'Rewrite the user\'s edit request into one precise, self-contained prompt for an image-edit model.',
+          'Rules:',
+          '- Preserve the user\'s intent exactly. Do not add new subjects, styles, or changes they did not ask for.',
+          '- State explicitly what must change AND what must stay the same (subject identity, composition, lighting, style) whenever the request implies it.',
+          '- Be concrete and visual; avoid vague words like "better" or "nicer" without specifics.',
+          promptLimit ? `- Keep the prompt under ${promptLimit} characters.` : '- Keep the prompt concise.',
+          '- Output ONLY the final prompt. No explanation, no quotes, no preamble.',
+        ].join('\n'),
+      },
+      { role: 'user', content: parts },
+    ],
+    signal,
+    1000,
+  )
+  return clampPrompt(cleanPrompt(text), promptLimit)
+}
+
+interface Verdict {
+  score: number
+  pass: boolean
+  issues: string[]
+  nextPrompt?: string
+}
+
+async function evaluateEdit(
+  params: AgentEditParams,
+  usedPrompt: string,
+  resultDataUrl: string,
+): Promise<Verdict> {
+  const { agentModel, userPrompt, images, promptLimit, signal } = params
+  const parts: ContentPart[] = [
+    {
+      type: 'text',
+      text: [
+        `Original user request: "${userPrompt}"`,
+        `Edit prompt that was used: "${usedPrompt}"`,
+        'The first image below is the ORIGINAL. The second is the EDITED RESULT.',
+      ].join('\n'),
+    },
+    { type: 'image_url', image_url: { url: images[0] } },
+    { type: 'image_url', image_url: { url: resultDataUrl } },
+    {
+      type: 'text',
+      text: [
+        'Review the edited result against the original request.',
+        'Respond with JSON only, in exactly this shape:',
+        '{"score": 0-100, "pass": true/false, "issues": ["short concrete problem", ...], "next_prompt": "..."}',
+        '- score: how fully and cleanly the result satisfies the request (100 = perfect).',
+        '- pass: true only if the result fully satisfies the request with no significant unwanted changes or artefacts.',
+        '- issues: the specific problems you found (empty when pass is true).',
+        '- next_prompt: when pass is false, a complete standalone edit prompt for editing the ORIGINAL image again — the original request plus corrections for every issue. It must make sense on its own, without referring to the failed attempt.',
+        promptLimit ? `- next_prompt must stay under ${promptLimit} characters.` : '',
+      ].join('\n'),
+    },
+  ]
+  const text = await chatText(
+    agentModel,
+    [
+      {
+        role: 'system',
+        content: 'You are a strict quality reviewer for AI image edits. You judge only what is visible in the images. Output JSON only.',
+      },
+      { role: 'user', content: parts },
+    ],
+    signal,
+    1600,
+  )
+  const start = text.indexOf('{')
+  const end = text.lastIndexOf('}')
+  if (start === -1 || end <= start) throw new Error('The agent model returned an unreadable review. Pick a different agent model.')
+  const parsed = JSON.parse(text.slice(start, end + 1)) as {
+    score?: number
+    pass?: boolean
+    issues?: string[]
+    next_prompt?: string
+  }
+  const score = typeof parsed.score === 'number' ? Math.max(0, Math.min(100, parsed.score)) : 0
+  return {
+    score,
+    pass: parsed.pass === true,
+    issues: Array.isArray(parsed.issues) ? parsed.issues.filter((i) => typeof i === 'string') : [],
+    nextPrompt: parsed.next_prompt ? clampPrompt(cleanPrompt(parsed.next_prompt), promptLimit) : undefined,
+  }
+}
+
+function executeEdit(params: AgentEditParams, prompt: string): Promise<Blob> {
+  const { provider, images, veniceEditModel, falModel, falApiKey, signal } = params
+  if (provider === 'fal') {
+    if (!falModel) throw new Error('No fal.ai model selected')
+    if (!falApiKey) throw new Error('Add your fal.ai API key first')
+    // falEdit has no AbortSignal support; the loop checks the signal
+    // between steps, so a stop takes effect after the current edit.
+    return falEdit({ model: falModel, prompt, images }, falApiKey)
+  }
+  if (images.length > 1) {
+    return veniceBlob('/image/multi-edit', { images, prompt, modelId: veniceEditModel, safe_mode: false }, { signal })
+  }
+  return veniceBlob('/image/edit', { image: images[0], prompt, modelId: veniceEditModel, safe_mode: false }, { signal })
+}
+
+function blobToDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(reader.result as string)
+    reader.onerror = () => reject(reader.error ?? new Error('Could not read the edited image'))
+    reader.readAsDataURL(blob)
+  })
+}
+
+/**
+ * Runs the refine → edit → review → correct loop and resolves with the
+ * best (last) result. Intermediate results are reported via onResult.
+ */
+export async function runAgentEdit(params: AgentEditParams): Promise<{ blob: Blob; attempts: number }> {
+  const { maxAttempts, signal, onEvent, onResult } = params
+  const passScore = params.passScore ?? PASS_SCORE
+
+  throwIfAborted(signal)
+  onEvent?.({ type: 'refining', attempt: 1 })
+  let prompt = await refinePrompt(params)
+
+  let lastBlob: Blob | null = null
+  let attemptsUsed = 0
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    attemptsUsed = attempt
+    throwIfAborted(signal)
+    onEvent?.({ type: 'prompt', attempt, prompt })
+    onEvent?.({ type: 'editing', attempt })
+    lastBlob = await executeEdit(params, prompt)
+    onResult?.(lastBlob)
+    if (attempt >= maxAttempts) break
+
+    throwIfAborted(signal)
+    onEvent?.({ type: 'evaluating', attempt })
+    const resultDataUrl = await blobToDataUrl(lastBlob)
+    const verdict = await evaluateEdit(params, prompt, resultDataUrl)
+    onEvent?.({ type: 'verdict', attempt, score: verdict.score, pass: verdict.pass, issues: verdict.issues })
+    if (verdict.pass || verdict.score >= passScore) break
+    if (!verdict.nextPrompt) break
+    prompt = verdict.nextPrompt
+  }
+  if (!lastBlob) throw new Error('The agent produced no image')
+  return { blob: lastBlob, attempts: attemptsUsed }
+}

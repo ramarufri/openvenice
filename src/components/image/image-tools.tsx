@@ -1,12 +1,14 @@
 import { useState, useRef } from 'react'
 import { useAuthStore } from '../../stores/auth-store'
+import { useSettingsStore } from '../../stores/settings-store'
+import { runAgentEdit, type AgentEvent } from '../../lib/prompt-agent'
 import { useImageEdit, useImageMultiEdit, useImageUpscale, useBackgroundRemove } from '../../hooks/use-image-tools'
 import { useFalImageEdit } from '../../hooks/use-fal'
 import { useModels } from '../../hooks/use-models'
 import type { ImageConstraints } from '../../types/venice'
 import { useBlobUrl } from '../../hooks/use-blob-url'
 import { Select } from '../ui/select'
-import { Label, TextArea, PrimaryButton, ErrorText, EmptyState } from '../ui/shared'
+import { Label, TextArea, PrimaryButton, GhostButton, PillGroup, ErrorText, EmptyState } from '../ui/shared'
 import { cn } from '../../lib/utils'
 import { toast } from '../../stores/toast-store'
 import { processImageFiles } from '../../lib/image-file'
@@ -54,6 +56,22 @@ export function ImageTools() {
   const [falModel, setFalModel] = useState(FAL_EDIT_MODELS[0].value)
   const [falKeyInput, setFalKeyInput] = useState('')
   const isFal = provider === 'fal'
+
+  // Agent mode: a chat model refines the prompt, reviews each result
+  // against the request, and re-edits from the original images with a
+  // corrected prompt until the review passes or attempts run out.
+  const chatSelectedModel = useSettingsStore((s) => s.selectedModels['chat'])
+  const { data: textModels } = useModels('text')
+  const [agentEnabled, setAgentEnabled] = useState(false)
+  const [agentModelChoice, setAgentModelChoice] = useState('')
+  const [agentMaxAttempts, setAgentMaxAttempts] = useState(2)
+  const [agentRunning, setAgentRunning] = useState(false)
+  const [agentLog, setAgentLog] = useState<string[]>([])
+  const agentAbortRef = useRef<AbortController | null>(null)
+  const agentModel = agentModelChoice || chatSelectedModel || ''
+  const agentModelInfo = textModels?.find((m) => m.id === agentModel)
+  const agentVision = agentModelInfo?.model_spec?.capabilities?.supportsVision === true
+  const agentModelOptions = (textModels ?? []).map((m) => ({ value: m.id, label: m.model_spec?.name || m.id }))
 
   // Upscale state
   const [scale, setScale] = useState(2)
@@ -119,8 +137,64 @@ export function ImageTools() {
     resetResult()
   }
 
+  const formatAgentEvent = (e: AgentEvent): string | null => {
+    switch (e.type) {
+      case 'refining': return 'Refining your prompt with the agent model…'
+      case 'prompt': return `Attempt ${e.attempt} prompt: ${e.prompt}`
+      case 'editing': return `Attempt ${e.attempt}: running the edit…`
+      case 'evaluating': return `Attempt ${e.attempt}: reviewing the result…`
+      case 'verdict': return e.pass || e.score >= 85
+        ? `Attempt ${e.attempt}: score ${Math.round(e.score)}/100 — passed`
+        : `Attempt ${e.attempt}: score ${Math.round(e.score)}/100 — ${e.issues.length > 0 ? e.issues.join('; ') : 'needs another pass'}`
+      default: return null
+    }
+  }
+
+  const runAgent = async () => {
+    if (!imageData) return
+    if (!apiKey) { toast.error('Agent mode needs your Venice API key', 'The agent brain is a Venice chat model, even when the edit itself runs on fal.ai.'); return }
+    if (isFal && !falApiKey) { toast.error('Add your fal.ai API key first'); return }
+    if (!agentModel) { toast.error('Pick an agent model first'); return }
+    if (!agentVision) { toast.error('That agent model cannot see images', 'Agent mode reviews the result visually, so pick a vision-capable chat model.'); return }
+    resetResult()
+    setAgentLog([])
+    setAgentRunning(true)
+    const ac = new AbortController()
+    agentAbortRef.current = ac
+    try {
+      const { attempts } = await runAgentEdit({
+        agentModel,
+        userPrompt: editPrompt.trim(),
+        images: images.map((i) => i.data),
+        provider,
+        veniceEditModel: editModel,
+        falModel,
+        falApiKey: falApiKey ?? undefined,
+        maxAttempts: agentMaxAttempts,
+        promptLimit,
+        signal: ac.signal,
+        onEvent: (e) => {
+          const line = formatAgentEvent(e)
+          if (line) setAgentLog((prev) => [...prev, line])
+        },
+        onResult: (blob) => setResultBlob(blob),
+      })
+      setAgentLog((prev) => [...prev, `Done — final result from attempt ${attempts}.`])
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        setAgentLog((prev) => [...prev, 'Stopped.'])
+      } else {
+        toast.fromError(err, 'Agent edit failed')
+      }
+    } finally {
+      setAgentRunning(false)
+      agentAbortRef.current = null
+    }
+  }
+
   const handleProcess = () => {
     if (!imageData) return
+    if (tool === 'edit' && agentEnabled) { void runAgent(); return }
     resetResult()
     const opts = {
       onSuccess: (blob: Blob) => setResultBlob(blob),
@@ -145,7 +219,7 @@ export function ImageTools() {
     }
   }
 
-  const isLoading = editMutation.isPending || multiEditMutation.isPending || falMutation.isPending || upscaleMutation.isPending || bgRemoveMutation.isPending
+  const isLoading = agentRunning || editMutation.isPending || multiEditMutation.isPending || falMutation.isPending || upscaleMutation.isPending || bgRemoveMutation.isPending
   const error = editMutation.error || multiEditMutation.error || falMutation.error || upscaleMutation.error || bgRemoveMutation.error
 
   const downloadResult = () => {
@@ -269,6 +343,55 @@ export function ImageTools() {
             ) : (
               <div><Label hint={editModelOptions.length > EDIT_MODELS.length ? `${editModelOptions.length} models` : undefined}>Model</Label><Select value={editModel} onChange={setEditModel} options={editModelOptions} searchable /></div>
             )}
+            <div className="border-t border-white/[0.06] pt-4 flex flex-col gap-3">
+              <div className="flex items-center justify-between">
+                <Label>Agent mode</Label>
+                <button
+                  onClick={() => setAgentEnabled(!agentEnabled)}
+                  aria-label="Toggle agent mode"
+                  className={cn(
+                    'w-8 h-[18px] rounded-full transition-colors relative shrink-0',
+                    agentEnabled ? 'bg-white' : 'bg-white/[0.08]',
+                  )}
+                >
+                  <div className={cn(
+                    'absolute top-[2px] w-[14px] h-[14px] rounded-full transition-all',
+                    agentEnabled ? 'left-[16px] bg-black' : 'left-[2px] bg-white/30',
+                  )} />
+                </button>
+              </div>
+              {agentEnabled && (
+                <>
+                  <p className="text-[12px] text-white/30 leading-relaxed">A chat model refines your prompt, runs the edit, then reviews the result against your request. If it falls short, it re-edits from the original image with a corrected prompt. Each attempt costs one edit.</p>
+                  <div>
+                    <Label hint={agentModel && !agentVision ? 'needs vision' : undefined}>Agent model (chat)</Label>
+                    <Select value={agentModel} onChange={setAgentModelChoice} options={agentModelOptions} searchable />
+                  </div>
+                  {agentModel && !agentVision && (
+                    <p className="text-[12px] text-amber-300/80 leading-relaxed">This model cannot see images, so it cannot review results. Pick a vision-capable chat model.</p>
+                  )}
+                  {!apiKey && (
+                    <p className="text-[12px] text-white/30 leading-relaxed">Agent mode uses your Venice API key for the chat model, even when the edit runs on fal.ai.</p>
+                  )}
+                  <div>
+                    <Label>Max attempts</Label>
+                    <PillGroup
+                      options={[{ value: '1', label: '1' }, { value: '2', label: '2' }, { value: '3', label: '3' }]}
+                      value={String(agentMaxAttempts)}
+                      onChange={(v) => setAgentMaxAttempts(Number(v))}
+                      ariaLabel="Max attempts"
+                    />
+                  </div>
+                </>
+              )}
+            </div>
+            {agentLog.length > 0 && (
+              <div className="rounded-lg border border-white/[0.06] bg-white/[0.02] px-3 py-2.5 flex flex-col gap-1.5">
+                {agentLog.map((line, i) => (
+                  <p key={i} className="text-[12px] text-white/50 leading-relaxed break-words">{line}</p>
+                ))}
+              </div>
+            )}
           </>
         )}
 
@@ -313,11 +436,14 @@ export function ImageTools() {
 
         <PrimaryButton
           onClick={handleProcess}
-          disabled={images.length === 0 || (tool === 'edit' && isFal ? !falApiKey : !apiKey) || isLoading || (tool === 'edit' && !editPrompt.trim())}
+          disabled={images.length === 0 || (tool === 'edit' && agentEnabled ? !apiKey : tool === 'edit' && isFal ? !falApiKey : !apiKey) || isLoading || (tool === 'edit' && !editPrompt.trim())}
           loading={isLoading}
         >
-          {tool === 'edit' ? (images.length > 1 ? 'Combine & Edit Images' : 'Edit Image') : tool === 'upscale' ? 'Upscale Image' : 'Remove Background'}
+          {tool === 'edit' && agentEnabled ? 'Run Agent Edit' : tool === 'edit' ? (images.length > 1 ? 'Combine & Edit Images' : 'Edit Image') : tool === 'upscale' ? 'Upscale Image' : 'Remove Background'}
         </PrimaryButton>
+        {agentRunning && (
+          <GhostButton onClick={() => agentAbortRef.current?.abort()}>Stop agent</GhostButton>
+        )}
         {error && <ErrorText>{error.message}</ErrorText>}
       </div>
 

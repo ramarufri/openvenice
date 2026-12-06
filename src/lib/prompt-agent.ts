@@ -21,6 +21,14 @@
  * Every attempt is reviewed (including the last one), and the result
  * that is returned is the HIGHEST-SCORED attempt — not necessarily the
  * last one, since a corrected re-edit can also get worse.
+ *
+ * An HTTP error in one step does not abort the run: a failed edit is
+ * fed back to the agent model, which rewrites the prompt for the next
+ * attempt (this error-driven rewriting is also why agent runs often
+ * succeed where a verbatim prompt failed — each request is stateless,
+ * and the rewritten wording is a different request). Only fatal
+ * errors (auth, unknown model) stop the loop early, and only when no
+ * attempt has succeeded yet.
  */
 import { venice, veniceBlob } from './venice-client'
 import { falEdit } from './fal-client'
@@ -33,6 +41,8 @@ export type AgentEvent =
   | { type: 'evaluating'; attempt: number }
   | { type: 'verdict'; attempt: number; score: number; pass: boolean; issues: string[] }
   | { type: 'reviewFailed'; attempt: number }
+  | { type: 'refineFailed'; attempt: number }
+  | { type: 'editFailed'; attempt: number; message: string }
   | { type: 'best'; attempt: number; score: number }
 
 export interface AgentEditParams {
@@ -61,6 +71,25 @@ const PASS_SCORE = 85
 
 function throwIfAborted(signal?: AbortSignal) {
   if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
+}
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err)
+}
+
+function isAbortError(err: unknown, signal?: AbortSignal): boolean {
+  return signal?.aborted === true || (err instanceof DOMException && err.name === 'AbortError')
+}
+
+/**
+ * Errors that rewriting the prompt cannot fix: bad/missing API key,
+ * no permission, unknown model. Retrying would only waste attempts.
+ */
+function isFatalError(err: unknown): boolean {
+  const status = (err as { status?: unknown })?.status
+  if (typeof status === 'number') return status === 401 || status === 403 || status === 404
+  const msg = errorMessage(err)
+  return /HTTP (401|403|404)/.test(msg) || /API key not set/i.test(msg) || /authentication is required/i.test(msg)
 }
 
 async function chatText(model: string, messages: ChatMessage[], signal: AbortSignal | undefined, maxTokens: number): Promise<string> {
@@ -202,6 +231,47 @@ async function evaluateEdit(
   }
 }
 
+/**
+ * After an edit call fails (HTTP error, timeout, provider rejection),
+ * ask the agent model for a fresh standalone prompt: same intent, but
+ * reworded and clarified in light of the error. This is the same
+ * mechanism that makes agent runs pass where the verbatim prompt
+ * failed — the next attempt is a different, better-specified request.
+ */
+async function revisePromptAfterError(params: AgentEditParams, failedPrompt: string, errMsg: string): Promise<string> {
+  const { agentModel, userPrompt, promptLimit, signal } = params
+  const text = await chatText(
+    agentModel,
+    [
+      {
+        role: 'system',
+        content: [
+          'You are an expert prompt engineer for AI image editing.',
+          'An image-edit request just failed with an API error. Write a NEW standalone edit prompt for the same user request.',
+          'Rules:',
+          '- Preserve the user\'s intent exactly; do not drop any part of the requested change.',
+          '- Reword and clarify: be explicit about the subject, the change, and the legitimate context, and spell out what must stay the same. Avoid ambiguous phrasing that could be misread.',
+          '- If the error mentions the prompt being too long, shorten aggressively.',
+          promptLimit ? `- Keep the prompt under ${promptLimit} characters.` : '- Keep the prompt concise.',
+          '- Output ONLY the new prompt. No explanation, no quotes.',
+        ].join('\n'),
+      },
+      {
+        role: 'user',
+        content: [
+          `Original user request: "${userPrompt}"`,
+          `Prompt that failed: "${failedPrompt}"`,
+          `Error from the edit API: ${errMsg.slice(0, 600)}`,
+          'Write the revised edit prompt now.',
+        ].join('\n'),
+      },
+    ],
+    signal,
+    1000,
+  )
+  return clampPrompt(cleanPrompt(text), promptLimit)
+}
+
 function executeEdit(params: AgentEditParams, prompt: string): Promise<Blob> {
   const { provider, images, veniceEditModel, falModel, falApiKey, signal } = params
   if (provider === 'fal') {
@@ -238,19 +308,52 @@ export async function runAgentEdit(
 
   throwIfAborted(signal)
   onEvent?.({ type: 'refining', attempt: 1 })
-  let prompt = await refinePrompt(params)
+  let prompt: string
+  try {
+    prompt = await refinePrompt(params)
+  } catch (err) {
+    if (isAbortError(err, signal)) throw err
+    // Refinement is an optimisation, not a prerequisite: fall back to
+    // the user's own prompt and let the loop run.
+    onEvent?.({ type: 'refineFailed', attempt: 1 })
+    prompt = clampPrompt(params.userPrompt, params.promptLimit)
+  }
 
   // Every attempt is kept with its review score; the winner at the end
   // is the best score, not the last attempt. An attempt whose review
   // failed keeps score -1, so it only wins when nothing was reviewed.
   const candidates: Array<{ attempt: number; blob: Blob; score: number }> = []
   let attemptsUsed = 0
+  let lastError: Error | null = null
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     attemptsUsed = attempt
     throwIfAborted(signal)
     onEvent?.({ type: 'prompt', attempt, prompt })
     onEvent?.({ type: 'editing', attempt })
-    const blob = await executeEdit(params, prompt)
+    let blob: Blob
+    try {
+      blob = await executeEdit(params, prompt)
+    } catch (err) {
+      if (isAbortError(err, signal)) throw err
+      // An HTTP error in one attempt must not kill the loop: log it,
+      // let the agent model rewrite the prompt in light of the error,
+      // and spend the next attempt on the revised prompt.
+      lastError = err instanceof Error ? err : new Error(errorMessage(err))
+      onEvent?.({ type: 'editFailed', attempt, message: errorMessage(err).slice(0, 300) })
+      if (isFatalError(err)) {
+        if (candidates.length === 0) throw err
+        break
+      }
+      if (attempt >= maxAttempts) break
+      try {
+        prompt = await revisePromptAfterError(params, prompt, errorMessage(err))
+      } catch (reviseErr) {
+        if (isAbortError(reviseErr, signal)) throw reviseErr
+        // Keep the same prompt for the next attempt (e.g. transient
+        // chat errors); the edit may still succeed on a retry.
+      }
+      continue
+    }
     onResult?.(blob)
 
     throwIfAborted(signal)
@@ -273,7 +376,7 @@ export async function runAgentEdit(
       break
     }
   }
-  if (candidates.length === 0) throw new Error('The agent produced no image')
+  if (candidates.length === 0) throw lastError ?? new Error('The agent produced no image')
   const best = candidates.reduce((a, b) => (b.score > a.score ? b : a))
   onEvent?.({ type: 'best', attempt: best.attempt, score: best.score })
   // Show the winning attempt as the final result, even when a later

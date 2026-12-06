@@ -44,17 +44,54 @@ function falHeaders(apiKey: string): Record<string, string> {
   }
 }
 
+interface FalDetail {
+  loc?: Array<string | number>
+  msg?: string
+  type?: string
+  categories?: string[]
+}
+
+/** e.g. ["body", "prompt"] -> "prompt"; ["body", "image_urls", 1] -> "image 2" */
+function describeFlaggedInput(loc?: Array<string | number>): string | undefined {
+  if (!loc || loc.length === 0) return undefined
+  const field = loc[1]
+  if (field === 'prompt') return 'prompt'
+  if (field === 'image_urls') {
+    const index = loc[2]
+    return typeof index === 'number' ? `image ${index + 1}` : 'input image'
+  }
+  return typeof field === 'string' ? field : loc.join('.')
+}
+
 async function falError(res: Response): Promise<Error> {
   let message = `fal.ai request failed (HTTP ${res.status})`
   try {
     const body = (await res.json()) as {
-      detail?: string | Array<{ msg?: string }>
+      detail?: string | FalDetail[]
       error?: string | { message?: string }
     }
     if (typeof body.detail === 'string' && body.detail) message = body.detail
     else if (Array.isArray(body.detail)) {
-      const msgs = body.detail.map((d) => d.msg).filter(Boolean)
-      if (msgs.length > 0) message = msgs.join('; ')
+      // fal's typed errors (e.g. content_policy_violation) say which
+      // input was flagged (loc) and in which categories — surface both,
+      // so a rejection is diagnosable. The flagged value itself (the
+      // prompt text / image data) is never included.
+      const parts = body.detail
+        .map((d) => {
+          const where = describeFlaggedInput(d.loc)
+          const cats = d.categories?.filter(Boolean) ?? []
+          const extra = [
+            where ? `flagged: ${where}` : undefined,
+            cats.length > 0 ? `categories: ${cats.join(', ')}` : undefined,
+            cats.includes('model_moderated') ? 'model layer — try another model' : undefined,
+          ]
+            .filter(Boolean)
+            .join(' — ')
+          const msg = d.msg ?? 'fal.ai request failed'
+          return extra ? `${msg} (${extra})` : msg
+        })
+        .filter(Boolean)
+      if (parts.length > 0) message = parts.join('; ')
     } else if (typeof body.error === 'string' && body.error) message = body.error
     else if (body.error && typeof body.error === 'object' && body.error.message) message = body.error.message
   } catch { /* keep the status-based message */ }

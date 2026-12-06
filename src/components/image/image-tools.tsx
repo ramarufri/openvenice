@@ -8,7 +8,7 @@ import { useModels } from '../../hooks/use-models'
 import type { ImageConstraints } from '../../types/venice'
 import { useBlobUrl } from '../../hooks/use-blob-url'
 import { Select } from '../ui/select'
-import { Label, TextArea, PrimaryButton, GhostButton, PillGroup, ErrorText, EmptyState } from '../ui/shared'
+import { Label, TextArea, PrimaryButton, GhostButton, ErrorText, EmptyState } from '../ui/shared'
 import { cn } from '../../lib/utils'
 import { toast } from '../../stores/toast-store'
 import { processImageFiles } from '../../lib/image-file'
@@ -64,7 +64,13 @@ export function ImageTools() {
   const { data: textModels } = useModels('text')
   const [agentEnabled, setAgentEnabled] = useState(false)
   const [agentModelChoice, setAgentModelChoice] = useState('')
-  const [agentMaxAttempts, setAgentMaxAttempts] = useState(2)
+  // Attempts are user-configurable; an empty/invalid field means the
+  // default of 3. Values are clamped to 1-10 (each attempt is a paid edit).
+  const [agentAttemptsInput, setAgentAttemptsInput] = useState('')
+  const agentMaxAttempts = (() => {
+    const n = parseInt(agentAttemptsInput, 10)
+    return Number.isFinite(n) ? Math.min(10, Math.max(1, n)) : 3
+  })()
   const [agentRunning, setAgentRunning] = useState(false)
   const [agentLog, setAgentLog] = useState<string[]>([])
   const agentAbortRef = useRef<AbortController | null>(null)
@@ -374,13 +380,19 @@ export function ImageTools() {
                     <p className="text-[12px] text-white/30 leading-relaxed">Agent mode uses your Venice API key for the chat model, even when the edit runs on fal.ai.</p>
                   )}
                   <div>
-                    <Label>Max attempts</Label>
-                    <PillGroup
-                      options={[{ value: '1', label: '1' }, { value: '2', label: '2' }, { value: '3', label: '3' }]}
-                      value={String(agentMaxAttempts)}
-                      onChange={(v) => setAgentMaxAttempts(Number(v))}
-                      ariaLabel="Max attempts"
+                    <Label hint="empty = 3">Max attempts</Label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={10}
+                      step={1}
+                      value={agentAttemptsInput}
+                      onChange={(e) => setAgentAttemptsInput(e.target.value)}
+                      placeholder="3"
+                      aria-label="Max attempts"
+                      className="w-full bg-white/[0.04] border border-white/[0.06] rounded-md px-2.5 py-1.5 text-[13px] text-white/85 outline-none focus:border-white/[0.2] placeholder:text-white/30"
                     />
+                    <p className="text-[12px] text-white/30 mt-1.5 leading-relaxed">Leave empty to run up to 3 attempts (1–10).</p>
                   </div>
                 </>
               )}

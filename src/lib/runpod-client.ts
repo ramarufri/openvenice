@@ -294,7 +294,13 @@ export const RUNPOD_TEMPLATE_ID = '5jh3qn0i48'
 /** Network Volume holding the model files. */
 export const RUNPOD_VOLUME_ID = 'zxcxr6jmzi'
 export const RUNPOD_DATACENTER_ID = 'EU-RO-1'
-export const RUNPOD_GPU_POOL = 'ADA_24'
+/**
+ * Serverless GPU pools the worker may run on (24 GB+ cards present in
+ * the volume's data center): RTX 4090, RTX PRO 4500 Blackwell (32 GB)
+ * and the 24 GB Ampere pool (L4 there). Pinning only ADA_24 left
+ * workers THROTTLED waiting for a 4090.
+ */
+export const RUNPOD_GPU_POOLS = ['ADA_24', 'BLACKWELL_32', 'AMPERE_24']
 
 const MANAGED_STORAGE_KEY = 'runpod-managed-endpoint'
 const MANAGED_CONFIG_KEY = 'runpod-managed-config'
@@ -358,7 +364,7 @@ export async function createRunpodEndpoint(apiKey: string): Promise<string> {
       templateId: RUNPOD_TEMPLATE_ID,
       scaling: { type: 'QUEUE_DELAY', queueDelay: 4 },
       workers: { min: 0, max: 1, idleTimeout: 60 },
-      gpu: { pools: [RUNPOD_GPU_POOL], count: 1 },
+      gpu: { pools: RUNPOD_GPU_POOLS, count: 1 },
       mounts: { network: [{ volumeId: RUNPOD_VOLUME_ID }] },
       dataCenterIds: [RUNPOD_DATACENTER_ID],
     }),

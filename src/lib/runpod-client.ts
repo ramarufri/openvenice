@@ -130,8 +130,12 @@ export function buildQwenEditWorkflow(prompt: string, imageNames: string[], unet
  * the model vendor's example graph: TextEncodeQwenImage21 takes the
  * prompt, a negative prompt, the VAE, and the reference images (each
  * LoadImage re-joined with its alpha), and returns positive/negative
- * conditioning; the latent is an EmptyLatentImage sized to ~1MP at
- * the first image's aspect ratio. Needs ComfyUI >= 0.37 on the worker.
+ * conditioning plus an empty 64-channel latent sized to the first
+ * reference (sampling at any other size shifts the edit). The images
+ * go in through the node's dynamic `images` group, which the API
+ * format addresses with dotted keys (`images.image_1`, like the math
+ * node's `values.a`). Needs ComfyUI >= 0.37 on the worker; verified on
+ * 0.47.4 (worker/README.md).
  */
 export function buildQwen21Workflow(prompt: string, imageNames: string[], model: RunPodEditModel): Workflow {
   const wf: Workflow = {
@@ -156,7 +160,7 @@ export function buildQwen21Workflow(prompt: string, imageNames: string[], model:
     const joinId = String(11 + i * 2)
     wf[loadId] = { class_type: 'LoadImage', inputs: { image: name } }
     wf[joinId] = { class_type: 'JoinImageWithAlpha', inputs: { image: [loadId, 0], alpha: [loadId, 1] } }
-    encodeInputs[`image_${i + 1}`] = [joinId, 0]
+    encodeInputs[`images.image_${i + 1}`] = [joinId, 0]
   })
   wf['20'] = { class_type: 'TextEncodeQwenImage21', inputs: encodeInputs }
   wf['30'] = { class_type: 'GetImageSize', inputs: { image: ['10', 0] } }
@@ -180,7 +184,6 @@ export function buildQwen21Workflow(prompt: string, imageNames: string[], model:
     class_type: 'ModelSamplingFlux',
     inputs: { model: modelRef, max_shift: 0.6935483870967742, base_shift: 0.5, width: ['31', 1], height: ['32', 1] },
   }
-  wf['34'] = { class_type: 'EmptyLatentImage', inputs: { width: ['31', 1], height: ['32', 1], batch_size: 1 } }
   wf['35'] = {
     class_type: 'KSampler',
     inputs: {
@@ -192,7 +195,7 @@ export function buildQwen21Workflow(prompt: string, imageNames: string[], model:
       scheduler: 'simple',
       positive: ['20', 0],
       negative: ['20', 1],
-      latent_image: ['34', 0],
+      latent_image: ['20', 2],
       denoise: 1,
     },
   }
@@ -245,8 +248,12 @@ interface JobOutputImage {
 /* can be cleaned up on the next launch.                             */
 /* ------------------------------------------------------------------ */
 
-/** Template saved on the user's RunPod account (worker-comfyui). */
-export const RUNPOD_TEMPLATE_ID = '2lkquvlxix'
+/**
+ * Serverless template on the user's RunPod account: the worker image
+ * built by .github/workflows/worker-image.yml (worker-comfyui with
+ * ComfyUI 0.47.4, needed for Qwen-Image 2.1).
+ */
+export const RUNPOD_TEMPLATE_ID = '5jh3qn0i48'
 /** Network Volume holding the model files. */
 export const RUNPOD_VOLUME_ID = 'zxcxr6jmzi'
 export const RUNPOD_DATACENTER_ID = 'EU-RO-1'

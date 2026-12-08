@@ -30,7 +30,9 @@ RunPod コンソールの GitHub 連携（Serverless → New Endpoint → GitHub
 ### 2. テンプレートのイメージを差し替える
 
 アプリが自動作成するエンドポイントは、テンプレート `RUNPOD_TEMPLATE_ID`（`src/lib/runpod-client.ts`）から作られます。
-このテンプレートの Container Image を手順 1 のイメージに変更します。
+現在は Serverless テンプレート `openvenice-comfyui-qwen21`（`5jh3qn0i48`、イメージ `ghcr.io/ramarufri/openvenice-worker:comfyui-0.47.4`）です。
+イメージを更新したときは、このテンプレートの Container Image を新しいタグに変更します。
+（エンドポイントに付属するテンプレートは API から更新できないため、独立したテンプレートを使っています）
 既存のエンドポイント（手動で作ったもの）を使う場合は、そのエンドポイントのイメージも同じものに更新します。
 
 ### 3. モデルファイルを Network Volume に置く

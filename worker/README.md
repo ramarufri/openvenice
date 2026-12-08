@@ -22,7 +22,10 @@ Qwen Image Edit 2509 / 2511 は標準イメージでも動きますが、2.1 は
 2. Actions → `worker-image` → **Run workflow** で実行する（30〜60 分ほど）。
 3. 初回の push 後、GitHub のプロフィール → **Packages** → `openvenice-worker` → Package settings で
    Visibility を **Public** にする（非公開のままだと RunPod がイメージを取得できない）。
-4. 使うイメージは `ghcr.io/ramarufri/openvenice-worker:comfyui-<バージョン>`（例 `comfyui-0.47.4`）。
+4. 使うイメージは `ghcr.io/ramarufri/openvenice-worker:comfyui-<バージョン>-cu130`（例 `comfyui-0.47.4-cu130`）。
+   PyTorch は CUDA 13 用（cu130）のビルドを使います（ComfyUI は CUDA 13 未満だと大幅に遅くなると警告するため）。
+   cu130 はホストのドライバー 580 以上が必要なので、このイメージを使うエンドポイントは **最小 CUDA バージョンを 13.0** にしてください
+   （アプリが自動作成するエンドポイントは `RUNPOD_MIN_CUDA` で設定済み）。以前の CUDA 12.8 版は `comfyui-0.47.4` のタグで残っています。
 
 RunPod コンソールの GitHub 連携（Serverless → New Endpoint → GitHub Repo）でビルドする方法もありますが、
 アカウント連携に失敗する場合があるためこちらを標準にしています。

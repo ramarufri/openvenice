@@ -31,7 +31,7 @@ const POLL_INTERVAL_MS = 5000
 // A cold worker has to start the container AND load the model, which
 // can take minutes; warm edits are seconds. 15 minutes matches the
 // fal client's budget for the same reason.
-const POLL_TIMEOUT_MS = 900_000
+const POLL_TIMEOUT_MS = 1_500_000
 
 export interface RunPodEditModel {
   value: string
@@ -511,11 +511,39 @@ export function setManagedDeletionListener(fn: ((endpointId: string) => void) | 
   deletionListener = fn
 }
 
+/** Jobs in flight on the managed endpoint; it is never deleted while > 0. */
+let managedJobsInFlight = 0
+
 function scheduleManagedDeletion(apiKey: string) {
   if (idleTimer) clearTimeout(idleTimer)
   idleTimer = setTimeout(() => {
+    // A job is still queued or running: look again after another idle
+    // period instead of deleting the endpoint out from under it.
+    if (managedJobsInFlight > 0) { scheduleManagedDeletion(apiKey); return }
     void deleteManagedEndpoint(apiKey)
   }, getManagedIdleMinutes() * 60_000)
+}
+
+/**
+ * Marks a job in flight on `endpointId` if it is the app-managed
+ * endpoint. The returned release function ends the hold and restarts the
+ * idle countdown from now. A no-op for user-supplied endpoints.
+ */
+export function holdManagedEndpoint(endpointId: string): () => void {
+  const stored = readManagedEndpoint()
+  if (!stored || stored.endpointId !== endpointId) return () => {}
+  managedJobsInFlight++
+  let released = false
+  return () => {
+    if (released) return
+    released = true
+    managedJobsInFlight = Math.max(0, managedJobsInFlight - 1)
+    const current = readManagedEndpoint()
+    if (current && current.endpointId === endpointId) {
+      writeManagedEndpoint({ ...current, lastUsedAt: Date.now() })
+      if (lastApiKey) scheduleManagedDeletion(lastApiKey)
+    }
+  }
 }
 
 /**
@@ -582,6 +610,19 @@ export async function cleanupStaleManagedEndpoint(apiKey: string): Promise<boole
  * endpoint and resolves with the result as a Blob.
  */
 export async function runpodEdit(req: RunPodEditRequest): Promise<Blob> {
+  // Keep an app-managed endpoint alive while this job waits and runs:
+  // the idle auto-delete must count from the end of the last job, not
+  // from its start (a cold endpoint can spend 10+ minutes pulling the
+  // image before the job even starts).
+  const release = holdManagedEndpoint(req.endpointId)
+  try {
+    return await runpodEditJob(req)
+  } finally {
+    release()
+  }
+}
+
+async function runpodEditJob(req: RunPodEditRequest): Promise<Blob> {
   const { apiKey, endpointId, prompt, images } = req
   const model = RUNPOD_EDIT_MODELS.find((m) => m.value === req.model) ?? RUNPOD_EDIT_MODELS[0]
   // Shrink first: the relay's request body is capped at 4.5 MB, and the
@@ -642,7 +683,7 @@ export async function runpodEdit(req: RunPodEditRequest): Promise<Blob> {
       throw new Error(job.error ? `RunPod job ${job.status.toLowerCase()}: ${job.error}` : `RunPod job ${job.status.toLowerCase()}`)
     }
     if (Date.now() > deadline) {
-      throw new Error(`RunPod edit timed out after 15 minutes (last status ${lastStatus}). A cold worker can take minutes to start; check the endpoint in the RunPod console.`)
+      throw new Error(`RunPod edit timed out after 25 minutes (last status ${lastStatus}). A cold worker can take minutes to start; check the endpoint in the RunPod console.`)
     }
     await waitForNextPoll(POLL_INTERVAL_MS)
   }

@@ -19,10 +19,14 @@
  * references, mirroring the app's other providers.
  */
 
-const API_BASE = 'https://api.runpod.ai/v2'
-// The management API (endpoint create/delete) lives on a different
-// host than the job API.
-const MGMT_BASE = 'https://rest.runpod.io/v1'
+// Every RunPod call goes through the app's own /api/runpod relay
+// (api/runpod.ts, a Vercel Function): browsers cannot call RunPod's
+// APIs directly from this site — the requests fail with "Failed to
+// fetch" before reaching RunPod. `job` paths go to the job API
+// (api.runpod.ai/v2), `mgmt` paths to the REST v2 serverless API.
+const RELAY = '/api/runpod'
+const jobUrl = (path: string) => `${RELAY}?kind=job&path=${encodeURIComponent(path)}`
+const mgmtUrl = (path = '') => `${RELAY}?kind=mgmt&path=${encodeURIComponent(path)}`
 const POLL_INTERVAL_MS = 5000
 // A cold worker has to start the container AND load the model, which
 // can take minutes; warm edits are seconds. 15 minutes matches the
@@ -204,6 +208,39 @@ export function buildQwen21Workflow(prompt: string, imageNames: string[], model:
   return wf
 }
 
+/** Longest side for images sent to RunPod (the encoders work at ~1 MP). */
+const RUNPOD_MAX_DIMENSION = 1536
+/** Per-image data-URL ceiling, so up to 3 images fit the relay's 4.5 MB body. */
+const RUNPOD_MAX_DATA_URL = 1_300_000
+
+/**
+ * Re-encodes an image data URL to at most RUNPOD_MAX_DIMENSION px and
+ * RUNPOD_MAX_DATA_URL characters. WebP keeps transparency (the 2.1
+ * workflow joins each image with its alpha); quality steps down until
+ * it fits. Small images pass through untouched.
+ */
+async function shrinkForRunpod(dataUrl: string): Promise<string> {
+  const img = new Image()
+  img.src = dataUrl
+  await img.decode()
+  const longest = Math.max(img.naturalWidth, img.naturalHeight)
+  if (longest <= RUNPOD_MAX_DIMENSION && dataUrl.length <= RUNPOD_MAX_DATA_URL) return dataUrl
+  const scale = Math.min(1, RUNPOD_MAX_DIMENSION / longest)
+  const canvas = document.createElement('canvas')
+  canvas.width = Math.max(1, Math.round(img.naturalWidth * scale))
+  canvas.height = Math.max(1, Math.round(img.naturalHeight * scale))
+  const ctx = canvas.getContext('2d')
+  if (!ctx) return dataUrl
+  ctx.drawImage(img, 0, 0, canvas.width, canvas.height)
+  let out = dataUrl
+  for (const quality of [0.92, 0.85, 0.75, 0.65, 0.5]) {
+    out = canvas.toDataURL('image/webp', quality)
+    if (!out.startsWith('data:image/webp')) out = canvas.toDataURL('image/jpeg', quality)
+    if (out.length <= RUNPOD_MAX_DATA_URL) break
+  }
+  return out
+}
+
 function dataUrlParts(dataUrl: string, index: number): { name: string; image: string } {
   const match = dataUrl.match(/^data:image\/([a-z0-9]+);base64,(.*)$/i)
   if (!match) throw new Error('Source image is not a base64 data URL')
@@ -257,7 +294,13 @@ export const RUNPOD_TEMPLATE_ID = '5jh3qn0i48'
 /** Network Volume holding the model files. */
 export const RUNPOD_VOLUME_ID = 'zxcxr6jmzi'
 export const RUNPOD_DATACENTER_ID = 'EU-RO-1'
-export const RUNPOD_GPU_POOL = 'ADA_24'
+/**
+ * Serverless GPU pools the worker may run on (24 GB+ cards present in
+ * the volume's data center): RTX 4090, RTX PRO 4500 Blackwell (32 GB)
+ * and the 24 GB Ampere pool (L4 there). Pinning only ADA_24 left
+ * workers THROTTLED waiting for a 4090.
+ */
+export const RUNPOD_GPU_POOLS = ['ADA_24', 'BLACKWELL_32', 'AMPERE_24']
 
 const MANAGED_STORAGE_KEY = 'runpod-managed-endpoint'
 const MANAGED_CONFIG_KEY = 'runpod-managed-config'
@@ -312,7 +355,7 @@ async function mgmtError(res: Response): Promise<Error> {
 
 /** Creates a temporary endpoint from the saved template. */
 export async function createRunpodEndpoint(apiKey: string): Promise<string> {
-  const res = await fetch(`${MGMT_BASE}/endpoints`, {
+  const res = await fetch(mgmtUrl(), {
     method: 'POST',
     headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -321,7 +364,7 @@ export async function createRunpodEndpoint(apiKey: string): Promise<string> {
       templateId: RUNPOD_TEMPLATE_ID,
       scaling: { type: 'QUEUE_DELAY', queueDelay: 4 },
       workers: { min: 0, max: 1, idleTimeout: 60 },
-      gpu: { pools: [RUNPOD_GPU_POOL], count: 1 },
+      gpu: { pools: RUNPOD_GPU_POOLS, count: 1 },
       mounts: { network: [{ volumeId: RUNPOD_VOLUME_ID }] },
       dataCenterIds: [RUNPOD_DATACENTER_ID],
     }),
@@ -335,7 +378,7 @@ export async function createRunpodEndpoint(apiKey: string): Promise<string> {
 /** Deletes an endpoint; resolves false instead of throwing on failure. */
 export async function deleteRunpodEndpoint(apiKey: string, endpointId: string, keepalive = false): Promise<boolean> {
   try {
-    const res = await fetch(`${MGMT_BASE}/endpoints/${endpointId}`, {
+    const res = await fetch(mgmtUrl(`/${endpointId}`), {
       method: 'DELETE',
       headers: { Authorization: `Bearer ${apiKey}` },
       keepalive,
@@ -427,14 +470,17 @@ export async function cleanupStaleManagedEndpoint(apiKey: string): Promise<boole
 export async function runpodEdit(req: RunPodEditRequest): Promise<Blob> {
   const { apiKey, endpointId, prompt, images } = req
   const model = RUNPOD_EDIT_MODELS.find((m) => m.value === req.model) ?? RUNPOD_EDIT_MODELS[0]
-  const uploads = images.map((img, i) => dataUrlParts(img, i))
+  // Shrink first: the relay's request body is capped at 4.5 MB, and the
+  // Qwen encoders resize references to ~1 MP anyway.
+  const shrunk = await Promise.all(images.map((img) => shrinkForRunpod(img)))
+  const uploads = shrunk.map((img, i) => dataUrlParts(img, i))
   const imageNames = uploads.map((u) => u.name)
   const workflow = model.family === 'qwen21'
     ? buildQwen21Workflow(prompt, imageNames, model)
     : buildQwenEditWorkflow(prompt, imageNames, model.unet)
   const headers = { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' }
 
-  const submitRes = await fetch(`${API_BASE}/${endpointId}/run`, {
+  const submitRes = await fetch(jobUrl(`/${endpointId}/run`), {
     method: 'POST',
     headers,
     body: JSON.stringify({ input: { workflow, images: uploads } }),
@@ -446,7 +492,7 @@ export async function runpodEdit(req: RunPodEditRequest): Promise<Blob> {
   const deadline = Date.now() + POLL_TIMEOUT_MS
   let lastStatus = 'IN_QUEUE'
   for (;;) {
-    const statusRes = await fetch(`${API_BASE}/${endpointId}/status/${submitted.id}`, { headers })
+    const statusRes = await fetch(jobUrl(`/${endpointId}/status/${submitted.id}`), { headers })
     if (!statusRes.ok) throw await runpodError(statusRes)
     const job = (await statusRes.json()) as {
       status?: string

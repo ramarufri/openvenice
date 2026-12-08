@@ -4,6 +4,8 @@ import { useSettingsStore } from '../../stores/settings-store'
 import { runAgentEdit, type AgentEvent } from '../../lib/prompt-agent'
 import { useImageEdit, useImageMultiEdit, useImageUpscale, useBackgroundRemove } from '../../hooks/use-image-tools'
 import { useFalImageEdit } from '../../hooks/use-fal'
+import { useRunPodImageEdit } from '../../hooks/use-runpod'
+import { RUNPOD_EDIT_MODELS } from '../../lib/runpod-client'
 import { useModels } from '../../hooks/use-models'
 import type { ImageConstraints } from '../../types/venice'
 import { useBlobUrl } from '../../hooks/use-blob-url'
@@ -42,6 +44,10 @@ const FAL_MAX_IMAGES = 3
 export function ImageTools() {
   const apiKey = useAuthStore((s) => s.apiKey)
   const falApiKey = useAuthStore((s) => s.falApiKey)
+  const runpodApiKey = useAuthStore((s) => s.runpodApiKey)
+  const runpodEndpointId = useAuthStore((s) => s.runpodEndpointId)
+  const setRunpodCredentials = useAuthStore((s) => s.setRunpodCredentials)
+  const clearRunpodCredentials = useAuthStore((s) => s.clearRunpodCredentials)
   const setFalApiKey = useAuthStore((s) => s.setFalApiKey)
   const clearFalApiKey = useAuthStore((s) => s.clearFalApiKey)
   const [tool, setTool] = useState<Tool>('edit')
@@ -52,10 +58,16 @@ export function ImageTools() {
   // Edit state
   const [editPrompt, setEditPrompt] = useState('')
   const [editModel, setEditModel] = useState('qwen-edit')
-  const [provider, setProvider] = useState<'venice' | 'fal'>('venice')
+  const [provider, setProvider] = useState<'venice' | 'fal' | 'runpod'>('venice')
   const [falModel, setFalModel] = useState(FAL_EDIT_MODELS[0].value)
   const [falKeyInput, setFalKeyInput] = useState('')
   const isFal = provider === 'fal'
+  const isRunpod = provider === 'runpod'
+  const [runpodModel, setRunpodModel] = useState(RUNPOD_EDIT_MODELS[0].value)
+  const [runpodKeyInput, setRunpodKeyInput] = useState('')
+  const [runpodEndpointInput, setRunpodEndpointInput] = useState('')
+  const runpodUnet = RUNPOD_EDIT_MODELS.find((m) => m.value === runpodModel)?.unet
+  const hasRunpodCredentials = Boolean(runpodApiKey && runpodEndpointId)
 
   // Agent mode: a chat model refines the prompt, reviews each result
   // against the request, and re-edits from the original images with a
@@ -88,6 +100,7 @@ export function ImageTools() {
   const editMutation = useImageEdit()
   const multiEditMutation = useImageMultiEdit()
   const falMutation = useFalImageEdit()
+  const runpodMutation = useRunPodImageEdit()
   const upscaleMutation = useImageUpscale()
   const bgRemoveMutation = useBackgroundRemove()
 
@@ -111,8 +124,8 @@ export function ImageTools() {
         ? catalogOptions
         : [{ value: 'qwen-edit', label: 'Qwen Edit' }, ...catalogOptions])
     : EDIT_MODELS
-  const maxImages = isFal ? FAL_MAX_IMAGES : (editConstraints?.maxInputImages ?? (editConstraints?.combineImages === false ? 1 : 3))
-  const promptLimit = isFal ? undefined : editConstraints?.promptCharacterLimit
+  const maxImages = isFal || isRunpod ? FAL_MAX_IMAGES : (editConstraints?.maxInputImages ?? (editConstraints?.combineImages === false ? 1 : 3))
+  const promptLimit = isFal || isRunpod ? undefined : editConstraints?.promptCharacterLimit
   const imageData = images[0]?.data ?? null
 
   // Multiple images can be picked at once (the file input carries the
@@ -162,8 +175,9 @@ export function ImageTools() {
 
   const runAgent = async () => {
     if (!imageData) return
-    if (!apiKey) { toast.error('Agent mode needs your Venice API key', 'The agent brain is a Venice chat model, even when the edit itself runs on fal.ai.'); return }
+    if (!apiKey) { toast.error('Agent mode needs your Venice API key', 'The agent brain is a Venice chat model, even when the edit itself runs on fal.ai or RunPod.'); return }
     if (isFal && !falApiKey) { toast.error('Add your fal.ai API key first'); return }
+    if (isRunpod && !hasRunpodCredentials) { toast.error('Add your RunPod API key and endpoint ID first'); return }
     if (!agentModel) { toast.error('Pick an agent model first'); return }
     if (!agentVision) { toast.error('That agent model cannot see images', 'Agent mode reviews the result visually, so pick a vision-capable chat model.'); return }
     resetResult()
@@ -180,6 +194,9 @@ export function ImageTools() {
         veniceEditModel: editModel,
         falModel,
         falApiKey: falApiKey ?? undefined,
+        runpodApiKey: runpodApiKey ?? undefined,
+        runpodEndpointId: runpodEndpointId ?? undefined,
+        runpodUnet,
         maxAttempts: agentMaxAttempts,
         promptLimit,
         signal: ac.signal,
@@ -214,6 +231,8 @@ export function ImageTools() {
     }
     if (tool === 'edit' && isFal) {
       falMutation.mutate({ model: falModel, prompt: editPrompt.trim(), images: images.map((i) => i.data) }, opts)
+    } else if (tool === 'edit' && isRunpod) {
+      runpodMutation.mutate({ prompt: editPrompt.trim(), images: images.map((i) => i.data), unetName: runpodUnet }, opts)
     } else if (tool === 'edit') {
       if (images.length > 1) {
         // Several images: first is the base image, the rest are references.
@@ -231,14 +250,23 @@ export function ImageTools() {
     }
   }
 
-  const isLoading = agentRunning || editMutation.isPending || multiEditMutation.isPending || falMutation.isPending || upscaleMutation.isPending || bgRemoveMutation.isPending
-  const error = editMutation.error || multiEditMutation.error || falMutation.error || upscaleMutation.error || bgRemoveMutation.error
+  const isLoading = agentRunning || editMutation.isPending || multiEditMutation.isPending || falMutation.isPending || runpodMutation.isPending || upscaleMutation.isPending || bgRemoveMutation.isPending
+  const error = editMutation.error || multiEditMutation.error || falMutation.error || runpodMutation.error || upscaleMutation.error || bgRemoveMutation.error
+  const editKeyMissing = tool !== 'edit'
+    ? !apiKey
+    : agentEnabled
+      ? !apiKey || (isFal && !falApiKey) || (isRunpod && !hasRunpodCredentials)
+      : isRunpod
+        ? !hasRunpodCredentials
+        : isFal
+          ? !falApiKey
+          : !apiKey
 
   const downloadResult = () => {
     if (!resultUrl) return
     const a = document.createElement('a')
     a.href = resultUrl
-    a.download = `${isFal ? 'fal' : 'venice'}-${tool}-result.png`
+    a.download = `${isRunpod ? 'runpod' : isFal ? 'fal' : 'venice'}-${tool}-result.png`
     a.click()
   }
 
@@ -318,7 +346,7 @@ export function ImageTools() {
             <div><Label hint={promptLimit ? `max ${promptLimit.toLocaleString()}` : undefined}>Edit prompt</Label><TextArea value={editPrompt} onChange={setEditPrompt} placeholder="Change the background to a sunset beach..." rows={3} maxLength={promptLimit} /></div>
             <div>
               <Label>Provider</Label>
-              <Select value={provider} onChange={(v) => setProvider(v as 'venice' | 'fal')} options={[{ value: 'venice', label: 'Venice' }, { value: 'fal', label: 'fal.ai' }]} />
+              <Select value={provider} onChange={(v) => setProvider(v as 'venice' | 'fal' | 'runpod')} options={[{ value: 'venice', label: 'Venice' }, { value: 'fal', label: 'fal.ai' }, { value: 'runpod', label: 'RunPod (self-hosted)' }]} />
             </div>
             {isFal ? (
               <>
@@ -351,6 +379,50 @@ export function ImageTools() {
                     <p className="text-[12px] text-white/30 mt-2 leading-relaxed">Kept in this browser session only. Requests send X-Fal-Store-IO: 0, so fal.ai does not store your prompts or images in its request history, and disable the safety checker (fal may still check accounts it has not authorized to disable it).</p>
                   </div>
                 )}
+              </>
+            ) : isRunpod ? (
+              <>
+                <div><Label>Model</Label><Select value={runpodModel} onChange={setRunpodModel} options={RUNPOD_EDIT_MODELS} searchable /></div>
+                {hasRunpodCredentials ? (
+                  <div className="flex items-center justify-between">
+                    <span className="text-[12px] text-white/35">RunPod endpoint saved for this session</span>
+                    <button onClick={clearRunpodCredentials} className="text-[12px] text-white/45 hover:text-rose-300 transition-colors">Remove</button>
+                  </div>
+                ) : (
+                  <div className="flex flex-col gap-2">
+                    <div>
+                      <Label>RunPod API key</Label>
+                      <input
+                        type="password"
+                        value={runpodKeyInput}
+                        onChange={(e) => setRunpodKeyInput(e.target.value)}
+                        placeholder="Paste your RunPod API key"
+                        aria-label="RunPod API key"
+                        className="w-full bg-white/[0.04] border border-white/[0.06] rounded-md px-2.5 py-1.5 text-[13px] text-white/85 outline-none focus:border-white/[0.2] placeholder:text-white/30"
+                      />
+                    </div>
+                    <div>
+                      <Label>Endpoint ID</Label>
+                      <input
+                        type="text"
+                        value={runpodEndpointInput}
+                        onChange={(e) => setRunpodEndpointInput(e.target.value)}
+                        placeholder="Serverless endpoint ID"
+                        aria-label="RunPod endpoint ID"
+                        className="w-full bg-white/[0.04] border border-white/[0.06] rounded-md px-2.5 py-1.5 text-[13px] text-white/85 outline-none focus:border-white/[0.2] placeholder:text-white/30"
+                      />
+                    </div>
+                    <button
+                      onClick={() => { if (runpodKeyInput.trim() && runpodEndpointInput.trim()) { setRunpodCredentials(runpodKeyInput.trim(), runpodEndpointInput.trim()); setRunpodKeyInput(''); setRunpodEndpointInput('') } }}
+                      disabled={!runpodKeyInput.trim() || !runpodEndpointInput.trim()}
+                      className="px-3 py-1.5 text-[13px] font-medium rounded-md bg-white text-black disabled:opacity-40"
+                    >
+                      Save
+                    </button>
+                    <p className="text-[12px] text-white/30 leading-relaxed">Kept in this browser session only.</p>
+                  </div>
+                )}
+                <p className="text-[12px] text-white/30 leading-relaxed">Runs ComfyUI on your own RunPod Serverless endpoint (worker-comfyui), so no external content checker sits in front of the model. The endpoint volume must hold the model files with the standard ComfyUI names: the selected UNET, qwen_2.5_vl_7b_fp8_scaled.safetensors, and qwen_image_vae.safetensors. The first run after idle can take a few minutes while a worker starts.</p>
               </>
             ) : (
               <div><Label hint={editModelOptions.length > EDIT_MODELS.length ? `${editModelOptions.length} models` : undefined}>Model</Label><Select value={editModel} onChange={setEditModel} options={editModelOptions} searchable /></div>
@@ -454,7 +526,7 @@ export function ImageTools() {
 
         <PrimaryButton
           onClick={handleProcess}
-          disabled={images.length === 0 || (tool === 'edit' && agentEnabled ? !apiKey : tool === 'edit' && isFal ? !falApiKey : !apiKey) || isLoading || (tool === 'edit' && !editPrompt.trim())}
+          disabled={images.length === 0 || editKeyMissing || isLoading || (tool === 'edit' && !editPrompt.trim())}
           loading={isLoading}
         >
           {tool === 'edit' && agentEnabled ? 'Run Agent Edit' : tool === 'edit' ? (images.length > 1 ? 'Combine & Edit Images' : 'Edit Image') : tool === 'upscale' ? 'Upscale Image' : 'Remove Background'}

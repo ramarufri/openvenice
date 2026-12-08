@@ -2,6 +2,7 @@ import { create } from 'zustand'
 
 const SESSION_KEY = 'venice-auth'
 const FAL_SESSION_KEY = 'fal-auth'
+const RUNPOD_SESSION_KEY = 'runpod-auth'
 const ENCRYPTED_KEY = 'venice-auth-enc'
 const PBKDF2_ITERATIONS = 250_000
 
@@ -20,6 +21,10 @@ interface AuthState {
   falApiKey: string | null
   setFalApiKey: (key: string) => void
   clearFalApiKey: () => void
+  runpodApiKey: string | null
+  runpodEndpointId: string | null
+  setRunpodCredentials: (apiKey: string, endpointId: string) => void
+  clearRunpodCredentials: () => void
 }
 
 const b64encode = (buf: ArrayBuffer): string =>
@@ -148,5 +153,31 @@ export const useAuthStore = create<AuthState>()((set) => ({
   clearFalApiKey: () => {
     try { sessionStorage.removeItem(FAL_SESSION_KEY) } catch { /* noop */ }
     set({ falApiKey: null })
+  },
+
+  // RunPod credentials for the self-hosted Edit provider (Serverless
+  // endpoint running ComfyUI). Session-only, same as the fal key.
+  runpodApiKey: (() => {
+    try {
+      const raw = sessionStorage.getItem(RUNPOD_SESSION_KEY)
+      return raw ? (JSON.parse(raw) as { apiKey?: string }).apiKey ?? null : null
+    } catch { return null }
+  })(),
+
+  runpodEndpointId: (() => {
+    try {
+      const raw = sessionStorage.getItem(RUNPOD_SESSION_KEY)
+      return raw ? (JSON.parse(raw) as { endpointId?: string }).endpointId ?? null : null
+    } catch { return null }
+  })(),
+
+  setRunpodCredentials: (apiKey, endpointId) => {
+    try { sessionStorage.setItem(RUNPOD_SESSION_KEY, JSON.stringify({ apiKey, endpointId })) } catch { /* noop */ }
+    set({ runpodApiKey: apiKey, runpodEndpointId: endpointId })
+  },
+
+  clearRunpodCredentials: () => {
+    try { sessionStorage.removeItem(RUNPOD_SESSION_KEY) } catch { /* noop */ }
+    set({ runpodApiKey: null, runpodEndpointId: null })
   },
 }))

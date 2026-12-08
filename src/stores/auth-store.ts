@@ -23,7 +23,11 @@ interface AuthState {
   clearFalApiKey: () => void
   runpodApiKey: string | null
   runpodEndpointId: string | null
+  runpodAutoManage: boolean
   setRunpodCredentials: (apiKey: string, endpointId: string) => void
+  setRunpodApiKey: (apiKey: string) => void
+  setRunpodEndpointId: (endpointId: string | null) => void
+  setRunpodAutoManage: (autoManage: boolean) => void
   clearRunpodCredentials: () => void
 }
 
@@ -157,6 +161,10 @@ export const useAuthStore = create<AuthState>()((set) => ({
 
   // RunPod credentials for the self-hosted Edit provider (Serverless
   // endpoint running ComfyUI). Session-only, same as the fal key.
+  // With auto-manage on (the default), only the API key is stored: the
+  // app creates a temporary endpoint on first use and deletes it after
+  // an idle timeout, so the endpoint id is filled in by the managed
+  // flow rather than pasted by the user.
   runpodApiKey: (() => {
     try {
       const raw = sessionStorage.getItem(RUNPOD_SESSION_KEY)
@@ -171,9 +179,44 @@ export const useAuthStore = create<AuthState>()((set) => ({
     } catch { return null }
   })(),
 
+  runpodAutoManage: (() => {
+    try {
+      const raw = sessionStorage.getItem(RUNPOD_SESSION_KEY)
+      const parsed = raw ? (JSON.parse(raw) as { autoManage?: boolean }) : null
+      return parsed?.autoManage ?? true
+    } catch { return true }
+  })(),
+
   setRunpodCredentials: (apiKey, endpointId) => {
-    try { sessionStorage.setItem(RUNPOD_SESSION_KEY, JSON.stringify({ apiKey, endpointId })) } catch { /* noop */ }
-    set({ runpodApiKey: apiKey, runpodEndpointId: endpointId })
+    try { sessionStorage.setItem(RUNPOD_SESSION_KEY, JSON.stringify({ apiKey, endpointId, autoManage: false })) } catch { /* noop */ }
+    set({ runpodApiKey: apiKey, runpodEndpointId: endpointId, runpodAutoManage: false })
+  },
+
+  setRunpodApiKey: (apiKey) => {
+    try {
+      const raw = sessionStorage.getItem(RUNPOD_SESSION_KEY)
+      const prev = raw ? (JSON.parse(raw) as Record<string, unknown>) : {}
+      sessionStorage.setItem(RUNPOD_SESSION_KEY, JSON.stringify({ ...prev, apiKey, autoManage: true }))
+    } catch { /* noop */ }
+    set({ runpodApiKey: apiKey, runpodAutoManage: true })
+  },
+
+  setRunpodEndpointId: (endpointId) => {
+    try {
+      const raw = sessionStorage.getItem(RUNPOD_SESSION_KEY)
+      const prev = raw ? (JSON.parse(raw) as Record<string, unknown>) : {}
+      sessionStorage.setItem(RUNPOD_SESSION_KEY, JSON.stringify({ ...prev, endpointId: endpointId ?? undefined }))
+    } catch { /* noop */ }
+    set({ runpodEndpointId: endpointId })
+  },
+
+  setRunpodAutoManage: (autoManage) => {
+    try {
+      const raw = sessionStorage.getItem(RUNPOD_SESSION_KEY)
+      const prev = raw ? (JSON.parse(raw) as Record<string, unknown>) : {}
+      sessionStorage.setItem(RUNPOD_SESSION_KEY, JSON.stringify({ ...prev, autoManage }))
+    } catch { /* noop */ }
+    set({ runpodAutoManage: autoManage })
   },
 
   clearRunpodCredentials: () => {

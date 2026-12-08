@@ -1,11 +1,11 @@
-import { useState, useRef } from 'react'
+import { useEffect, useState, useRef } from 'react'
 import { useAuthStore } from '../../stores/auth-store'
 import { useSettingsStore } from '../../stores/settings-store'
 import { runAgentEdit, type AgentEvent } from '../../lib/prompt-agent'
 import { useImageEdit, useImageMultiEdit, useImageUpscale, useBackgroundRemove } from '../../hooks/use-image-tools'
 import { useFalImageEdit } from '../../hooks/use-fal'
 import { useRunPodImageEdit } from '../../hooks/use-runpod'
-import { RUNPOD_EDIT_MODELS } from '../../lib/runpod-client'
+import { cleanupStaleManagedEndpoint, deleteManagedEndpoint, getManagedIdleMinutes, RUNPOD_EDIT_MODELS, setManagedDeletionListener, setManagedIdleMinutes } from '../../lib/runpod-client'
 import { useModels } from '../../hooks/use-models'
 import type { ImageConstraints } from '../../types/venice'
 import { useBlobUrl } from '../../hooks/use-blob-url'
@@ -46,7 +46,11 @@ export function ImageTools() {
   const falApiKey = useAuthStore((s) => s.falApiKey)
   const runpodApiKey = useAuthStore((s) => s.runpodApiKey)
   const runpodEndpointId = useAuthStore((s) => s.runpodEndpointId)
+  const runpodAutoManage = useAuthStore((s) => s.runpodAutoManage)
   const setRunpodCredentials = useAuthStore((s) => s.setRunpodCredentials)
+  const setRunpodApiKey = useAuthStore((s) => s.setRunpodApiKey)
+  const setRunpodEndpointId = useAuthStore((s) => s.setRunpodEndpointId)
+  const setRunpodAutoManage = useAuthStore((s) => s.setRunpodAutoManage)
   const clearRunpodCredentials = useAuthStore((s) => s.clearRunpodCredentials)
   const setFalApiKey = useAuthStore((s) => s.setFalApiKey)
   const clearFalApiKey = useAuthStore((s) => s.clearFalApiKey)
@@ -66,8 +70,27 @@ export function ImageTools() {
   const [runpodModel, setRunpodModel] = useState(RUNPOD_EDIT_MODELS[0].value)
   const [runpodKeyInput, setRunpodKeyInput] = useState('')
   const [runpodEndpointInput, setRunpodEndpointInput] = useState('')
-  const runpodUnet = RUNPOD_EDIT_MODELS.find((m) => m.value === runpodModel)?.unet
-  const hasRunpodCredentials = Boolean(runpodApiKey && runpodEndpointId)
+  const [runpodIdleInput, setRunpodIdleInput] = useState(() => String(getManagedIdleMinutes()))
+  const hasRunpodCredentials = Boolean(runpodApiKey && (runpodAutoManage || runpodEndpointId))
+
+  // Managed-endpoint housekeeping: when the idle auto-delete fires
+  // inside the client, reflect it here; and once per mount, delete a
+  // leftover endpoint whose idle budget expired while the app was
+  // closed.
+  const runpodCleanupDone = useRef(false)
+  useEffect(() => {
+    setManagedDeletionListener((deletedId) => {
+      if (useAuthStore.getState().runpodEndpointId === deletedId) setRunpodEndpointId(null)
+    })
+    return () => setManagedDeletionListener(null)
+  }, [setRunpodEndpointId])
+  useEffect(() => {
+    if (!runpodApiKey || runpodCleanupDone.current) return
+    runpodCleanupDone.current = true
+    void cleanupStaleManagedEndpoint(runpodApiKey).then((cleaned) => {
+      if (cleaned) setRunpodEndpointId(null)
+    })
+  }, [runpodApiKey, setRunpodEndpointId])
 
   // Agent mode: a chat model refines the prompt, reviews each result
   // against the request, and re-edits from the original images with a
@@ -177,7 +200,7 @@ export function ImageTools() {
     if (!imageData) return
     if (!apiKey) { toast.error('Agent mode needs your Venice API key', 'The agent brain is a Venice chat model, even when the edit itself runs on fal.ai or RunPod.'); return }
     if (isFal && !falApiKey) { toast.error('Add your fal.ai API key first'); return }
-    if (isRunpod && !hasRunpodCredentials) { toast.error('Add your RunPod API key and endpoint ID first'); return }
+    if (isRunpod && !hasRunpodCredentials) { toast.error(runpodAutoManage ? 'Add your RunPod API key first' : 'Add your RunPod API key and endpoint ID first'); return }
     if (!agentModel) { toast.error('Pick an agent model first'); return }
     if (!agentVision) { toast.error('That agent model cannot see images', 'Agent mode reviews the result visually, so pick a vision-capable chat model.'); return }
     resetResult()
@@ -196,7 +219,8 @@ export function ImageTools() {
         falApiKey: falApiKey ?? undefined,
         runpodApiKey: runpodApiKey ?? undefined,
         runpodEndpointId: runpodEndpointId ?? undefined,
-        runpodUnet,
+        runpodAutoManage,
+        runpodModel,
         maxAttempts: agentMaxAttempts,
         promptLimit,
         signal: ac.signal,
@@ -232,7 +256,7 @@ export function ImageTools() {
     if (tool === 'edit' && isFal) {
       falMutation.mutate({ model: falModel, prompt: editPrompt.trim(), images: images.map((i) => i.data) }, opts)
     } else if (tool === 'edit' && isRunpod) {
-      runpodMutation.mutate({ prompt: editPrompt.trim(), images: images.map((i) => i.data), unetName: runpodUnet }, opts)
+      runpodMutation.mutate({ prompt: editPrompt.trim(), images: images.map((i) => i.data), model: runpodModel }, opts)
     } else if (tool === 'edit') {
       if (images.length > 1) {
         // Several images: first is the base image, the rest are references.
@@ -362,6 +386,8 @@ export function ImageTools() {
                     <div className="flex gap-2">
                       <input
                         type="password"
+                        name="fal-api-key"
+                        autoComplete="current-password"
                         value={falKeyInput}
                         onChange={(e) => setFalKeyInput(e.target.value)}
                         placeholder="Paste your fal.ai key"
@@ -383,7 +409,83 @@ export function ImageTools() {
             ) : isRunpod ? (
               <>
                 <div><Label>Model</Label><Select value={runpodModel} onChange={setRunpodModel} options={RUNPOD_EDIT_MODELS} searchable /></div>
-                {hasRunpodCredentials ? (
+                <div className="flex items-center justify-between">
+                  <Label>Auto-manage endpoint</Label>
+                  <button
+                    onClick={() => setRunpodAutoManage(!runpodAutoManage)}
+                    aria-label="Toggle RunPod auto-manage"
+                    className={cn(
+                      'w-8 h-[18px] rounded-full transition-colors relative shrink-0',
+                      runpodAutoManage ? 'bg-white' : 'bg-white/[0.08]',
+                    )}
+                  >
+                    <div className={cn(
+                      'absolute top-[2px] w-[14px] h-[14px] rounded-full transition-all',
+                      runpodAutoManage ? 'left-[16px] bg-black' : 'left-[2px] bg-white/30',
+                    )} />
+                  </button>
+                </div>
+                {runpodAutoManage ? (
+                  <>
+                    {runpodApiKey ? (
+                      <div className="flex flex-col gap-2">
+                        <div className="flex items-center justify-between">
+                          <span className="text-[12px] text-white/35">RunPod key saved for this session</span>
+                          <button onClick={clearRunpodCredentials} className="text-[12px] text-white/45 hover:text-rose-300 transition-colors">Remove</button>
+                        </div>
+                        {runpodEndpointId && (
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[12px] text-white/35 truncate">Endpoint active: {runpodEndpointId}</span>
+                            <button
+                              onClick={() => { void deleteManagedEndpoint(runpodApiKey).then(() => setRunpodEndpointId(null)) }}
+                              className="text-[12px] text-white/45 hover:text-rose-300 transition-colors shrink-0"
+                            >
+                              End &amp; delete
+                            </button>
+                          </div>
+                        )}
+                        <div>
+                          <Label hint="minutes idle">Auto-delete after</Label>
+                          <input
+                            type="number"
+                            min={1}
+                            max={240}
+                            step={1}
+                            value={runpodIdleInput}
+                            onChange={(e) => { setRunpodIdleInput(e.target.value); const n = parseInt(e.target.value, 10); if (Number.isFinite(n)) setManagedIdleMinutes(n) }}
+                            aria-label="Auto-delete idle minutes"
+                            className="w-full bg-white/[0.04] border border-white/[0.06] rounded-md px-2.5 py-1.5 text-[13px] text-white/85 outline-none focus:border-white/[0.2]"
+                          />
+                        </div>
+                      </div>
+                    ) : (
+                      <div>
+                        <Label>RunPod API key</Label>
+                        <div className="flex gap-2">
+                          <input
+                            type="password"
+                            name="runpod-api-key"
+                            autoComplete="current-password"
+                            value={runpodKeyInput}
+                            onChange={(e) => setRunpodKeyInput(e.target.value)}
+                            placeholder="Paste your RunPod API key"
+                            aria-label="RunPod API key"
+                            className="flex-1 min-w-0 bg-white/[0.04] border border-white/[0.06] rounded-md px-2.5 py-1.5 text-[13px] text-white/85 outline-none focus:border-white/[0.2] placeholder:text-white/30"
+                          />
+                          <button
+                            onClick={() => { if (runpodKeyInput.trim()) { setRunpodApiKey(runpodKeyInput.trim()); setRunpodKeyInput('') } }}
+                            disabled={!runpodKeyInput.trim()}
+                            className="px-3 py-1.5 text-[13px] font-medium rounded-md bg-white text-black disabled:opacity-40"
+                          >
+                            Save
+                          </button>
+                        </div>
+                        <p className="text-[12px] text-white/30 mt-2 leading-relaxed">Kept in this browser session only.</p>
+                      </div>
+                    )}
+                    <p className="text-[12px] text-white/30 leading-relaxed">The app creates a temporary endpoint from your saved RunPod template (with the model volume attached) when you run an edit, and deletes it after the idle time above — a standing endpoint keeps a warm worker and bills even at min workers 0. The first edit takes longer: endpoint creation plus a worker cold start.</p>
+                  </>
+                ) : hasRunpodCredentials ? (
                   <div className="flex items-center justify-between">
                     <span className="text-[12px] text-white/35">RunPod endpoint saved for this session</span>
                     <button onClick={clearRunpodCredentials} className="text-[12px] text-white/45 hover:text-rose-300 transition-colors">Remove</button>
@@ -394,6 +496,8 @@ export function ImageTools() {
                       <Label>RunPod API key</Label>
                       <input
                         type="password"
+                        name="runpod-api-key"
+                        autoComplete="current-password"
                         value={runpodKeyInput}
                         onChange={(e) => setRunpodKeyInput(e.target.value)}
                         placeholder="Paste your RunPod API key"

@@ -20,6 +20,9 @@
  */
 
 const API_BASE = 'https://api.runpod.ai/v2'
+// The management API (endpoint create/delete) lives on a different
+// host than the job API.
+const MGMT_BASE = 'https://rest.runpod.io/v1'
 const POLL_INTERVAL_MS = 5000
 // A cold worker has to start the container AND load the model, which
 // can take minutes; warm edits are seconds. 15 minutes matches the
@@ -29,13 +32,44 @@ const POLL_TIMEOUT_MS = 900_000
 export interface RunPodEditModel {
   value: string
   label: string
+  /** Workflow family: the Qwen Image Edit graph, or Qwen-Image 2.1. */
+  family: 'edit' | 'qwen21'
   /** UNET filename as it must exist on the endpoint's volume. */
   unet: string
+  /** Text encoder filename (qwen21 family only; Edit uses the shared one). */
+  clip?: string
+  /** VAE filename (qwen21 family only; Edit uses the shared one). */
+  vae?: string
+  /** Optional LoRA stacked on the UNET (qwen21 Turbo). */
+  lora?: string
+  steps?: number
+  cfg?: number
 }
 
 export const RUNPOD_EDIT_MODELS: RunPodEditModel[] = [
-  { value: 'qwen-image-edit-2509', label: 'Qwen Image Edit 2509 (fp8)', unet: 'qwen_image_edit_2509_fp8_e4m3fn.safetensors' },
-  { value: 'qwen-image-edit-2511', label: 'Qwen Image Edit 2511 (fp8)', unet: 'qwen_image_edit_2511_fp8mixed.safetensors' },
+  {
+    value: 'qwen-image-2.1-omni-turbo',
+    label: 'Qwen Image 2.1 UC Omni Turbo (fp8, 8 steps)',
+    family: 'qwen21',
+    unet: 'qwen-image-2.1-step90000-FP8-comfy.safetensors',
+    clip: 'qwen3vl_8b_int8_convrot.safetensors',
+    vae: 'qwen_image_2.1_vae_bf16.safetensors',
+    lora: 'chatrlabs-omni-turbo-8step-fp32.safetensors',
+    steps: 8,
+    cfg: 1,
+  },
+  {
+    value: 'qwen-image-2.1-omni',
+    label: 'Qwen Image 2.1 UC Omni (fp8, 35 steps)',
+    family: 'qwen21',
+    unet: 'qwen-image-2.1-step90000-FP8-comfy.safetensors',
+    clip: 'qwen3vl_8b_int8_convrot.safetensors',
+    vae: 'qwen_image_2.1_vae_bf16.safetensors',
+    steps: 35,
+    cfg: 5,
+  },
+  { value: 'qwen-image-edit-2509', label: 'Qwen Image Edit 2509 (fp8)', family: 'edit', unet: 'qwen_image_edit_2509_fp8_e4m3fn.safetensors' },
+  { value: 'qwen-image-edit-2511', label: 'Qwen Image Edit 2511 (fp8)', family: 'edit', unet: 'qwen_image_edit_2511_fp8mixed.safetensors' },
 ]
 
 const CLIP_NAME = 'qwen_2.5_vl_7b_fp8_scaled.safetensors'
@@ -47,8 +81,8 @@ export interface RunPodEditRequest {
   prompt: string
   /** Source images as data URLs; the first is the base image. */
   images: string[]
-  /** UNET filename on the endpoint volume (see RUNPOD_EDIT_MODELS). */
-  unetName?: string
+  /** Model preset value from RUNPOD_EDIT_MODELS (defaults to the first). */
+  model?: string
 }
 
 type Workflow = Record<string, { class_type: string; inputs: Record<string, unknown> }>
@@ -91,6 +125,82 @@ export function buildQwenEditWorkflow(prompt: string, imageNames: string[], unet
   return wf
 }
 
+/**
+ * Builds the ComfyUI (API format) Qwen-Image 2.1 workflow, following
+ * the model vendor's example graph: TextEncodeQwenImage21 takes the
+ * prompt, a negative prompt, the VAE, and the reference images (each
+ * LoadImage re-joined with its alpha), and returns positive/negative
+ * conditioning; the latent is an EmptyLatentImage sized to ~1MP at
+ * the first image's aspect ratio. Needs ComfyUI >= 0.37 on the worker.
+ */
+export function buildQwen21Workflow(prompt: string, imageNames: string[], model: RunPodEditModel): Workflow {
+  const wf: Workflow = {
+    '1': { class_type: 'UNETLoader', inputs: { unet_name: model.unet, weight_dtype: 'default' } },
+    '3': { class_type: 'CLIPLoader', inputs: { clip_name: model.clip ?? '', type: 'qwen_image', device: 'default' } },
+    '4': { class_type: 'VAELoader', inputs: { vae_name: model.vae ?? '' } },
+  }
+  let modelRef: [string, number] = ['1', 0]
+  if (model.lora) {
+    wf['2'] = { class_type: 'LoraLoaderModelOnly', inputs: { model: modelRef, lora_name: model.lora, strength_model: 1 } }
+    modelRef = ['2', 0]
+  }
+  const encodeInputs: Record<string, unknown> = {
+    clip: ['3', 0],
+    vae: ['4', 0],
+    prompt,
+    negative_prompt: '',
+    resolution: 1024,
+  }
+  imageNames.forEach((name, i) => {
+    const loadId = String(10 + i * 2)
+    const joinId = String(11 + i * 2)
+    wf[loadId] = { class_type: 'LoadImage', inputs: { image: name } }
+    wf[joinId] = { class_type: 'JoinImageWithAlpha', inputs: { image: [loadId, 0], alpha: [loadId, 1] } }
+    encodeInputs[`image_${i + 1}`] = [joinId, 0]
+  })
+  wf['20'] = { class_type: 'TextEncodeQwenImage21', inputs: encodeInputs }
+  wf['30'] = { class_type: 'GetImageSize', inputs: { image: ['10', 0] } }
+  wf['31'] = {
+    class_type: 'ComfyMathExpression',
+    inputs: {
+      expression: 'max(256, 32 * round(sqrt(1048576 * min(4, max(0.25, a / b))) / 32))',
+      'values.a': ['30', 0],
+      'values.b': ['30', 1],
+    },
+  }
+  wf['32'] = {
+    class_type: 'ComfyMathExpression',
+    inputs: {
+      expression: 'max(256, 32 * round(sqrt(1048576 / min(4, max(0.25, a / b))) / 32))',
+      'values.a': ['30', 0],
+      'values.b': ['30', 1],
+    },
+  }
+  wf['33'] = {
+    class_type: 'ModelSamplingFlux',
+    inputs: { model: modelRef, max_shift: 0.6935483870967742, base_shift: 0.5, width: ['31', 1], height: ['32', 1] },
+  }
+  wf['34'] = { class_type: 'EmptyLatentImage', inputs: { width: ['31', 1], height: ['32', 1], batch_size: 1 } }
+  wf['35'] = {
+    class_type: 'KSampler',
+    inputs: {
+      model: ['33', 0],
+      seed: Math.floor(Math.random() * 2 ** 31),
+      steps: model.steps ?? 35,
+      cfg: model.cfg ?? 5,
+      sampler_name: 'euler',
+      scheduler: 'simple',
+      positive: ['20', 0],
+      negative: ['20', 1],
+      latent_image: ['34', 0],
+      denoise: 1,
+    },
+  }
+  wf['36'] = { class_type: 'VAEDecode', inputs: { samples: ['35', 0], vae: ['4', 0] } }
+  wf['37'] = { class_type: 'SaveImage', inputs: { images: ['36', 0], filename_prefix: 'openvenice_edit' } }
+  return wf
+}
+
 function dataUrlParts(dataUrl: string, index: number): { name: string; image: string } {
   const match = dataUrl.match(/^data:image\/([a-z0-9]+);base64,(.*)$/i)
   if (!match) throw new Error('Source image is not a base64 data URL')
@@ -123,15 +233,198 @@ interface JobOutputImage {
   data?: string
 }
 
+/* ------------------------------------------------------------------ */
+/* Auto-managed endpoints                                              */
+/*                                                                     */
+/* A freshly created endpoint keeps a warm worker for a while even   */
+/* at min-workers 0, so leaving one standing bills by the hour. The  */
+/* managed flow instead creates a temporary endpoint from the saved  */
+/* template on first use, reuses it while edits keep coming, and     */
+/* deletes it after an idle timeout (or on demand). The endpoint id  */
+/* is kept in localStorage so a leftover from a crashed/closed tab   */
+/* can be cleaned up on the next launch.                             */
+/* ------------------------------------------------------------------ */
+
+/** Template saved on the user's RunPod account (worker-comfyui). */
+export const RUNPOD_TEMPLATE_ID = '2lkquvlxix'
+/** Network Volume holding the model files. */
+export const RUNPOD_VOLUME_ID = 'zxcxr6jmzi'
+export const RUNPOD_DATACENTER_ID = 'EU-RO-1'
+export const RUNPOD_GPU_POOL = 'ADA_24'
+
+const MANAGED_STORAGE_KEY = 'runpod-managed-endpoint'
+const MANAGED_CONFIG_KEY = 'runpod-managed-config'
+export const DEFAULT_MANAGED_IDLE_MINUTES = 10
+
+interface StoredManagedEndpoint {
+  endpointId: string
+  createdAt: number
+  lastUsedAt: number
+}
+
+function readManagedEndpoint(): StoredManagedEndpoint | null {
+  try {
+    const raw = localStorage.getItem(MANAGED_STORAGE_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as StoredManagedEndpoint
+    return parsed.endpointId ? parsed : null
+  } catch { return null }
+}
+
+function writeManagedEndpoint(entry: StoredManagedEndpoint | null) {
+  try {
+    if (entry) localStorage.setItem(MANAGED_STORAGE_KEY, JSON.stringify(entry))
+    else localStorage.removeItem(MANAGED_STORAGE_KEY)
+  } catch { /* storage unavailable: managed flow degrades to per-call create */ }
+}
+
+export function getManagedIdleMinutes(): number {
+  try {
+    const raw = localStorage.getItem(MANAGED_CONFIG_KEY)
+    const n = raw ? (JSON.parse(raw) as { idleMinutes?: number }).idleMinutes : undefined
+    return typeof n === 'number' && n >= 1 && n <= 240 ? n : DEFAULT_MANAGED_IDLE_MINUTES
+  } catch { return DEFAULT_MANAGED_IDLE_MINUTES }
+}
+
+export function setManagedIdleMinutes(minutes: number) {
+  const clamped = Math.min(240, Math.max(1, Math.floor(minutes) || DEFAULT_MANAGED_IDLE_MINUTES))
+  try { localStorage.setItem(MANAGED_CONFIG_KEY, JSON.stringify({ idleMinutes: clamped })) } catch { /* noop */ }
+  // Re-arm the timer for a live session with the new budget.
+  if (idleTimer && lastApiKey) scheduleManagedDeletion(lastApiKey)
+}
+
+async function mgmtError(res: Response): Promise<Error> {
+  let message = `RunPod management request failed (HTTP ${res.status})`
+  try {
+    const body = (await res.json()) as { detail?: string; title?: string; error?: string }
+    if (body.detail) message = `RunPod: ${body.detail}`
+    else if (body.error) message = `RunPod: ${body.error}`
+  } catch { /* keep the status-based message */ }
+  return new Error(message)
+}
+
+/** Creates a temporary endpoint from the saved template. */
+export async function createRunpodEndpoint(apiKey: string): Promise<string> {
+  const res = await fetch(`${MGMT_BASE}/endpoints`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      type: 'QUEUE',
+      name: 'openvenice-comfyui',
+      templateId: RUNPOD_TEMPLATE_ID,
+      scaling: { type: 'QUEUE_DELAY', queueDelay: 4 },
+      workers: { min: 0, max: 1, idleTimeout: 60 },
+      gpu: { pools: [RUNPOD_GPU_POOL], count: 1 },
+      mounts: { network: [{ volumeId: RUNPOD_VOLUME_ID }] },
+      dataCenterIds: [RUNPOD_DATACENTER_ID],
+    }),
+  })
+  if (!res.ok) throw await mgmtError(res)
+  const body = (await res.json()) as { id?: string }
+  if (!body.id) throw new Error('RunPod did not return an endpoint id')
+  return body.id
+}
+
+/** Deletes an endpoint; resolves false instead of throwing on failure. */
+export async function deleteRunpodEndpoint(apiKey: string, endpointId: string, keepalive = false): Promise<boolean> {
+  try {
+    const res = await fetch(`${MGMT_BASE}/endpoints/${endpointId}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${apiKey}` },
+      keepalive,
+    })
+    return res.ok || res.status === 404
+  } catch { return false }
+}
+
+let idleTimer: ReturnType<typeof setTimeout> | null = null
+let lastApiKey: string | null = null
+let ensureInFlight: Promise<string> | null = null
+let deletionListener: ((endpointId: string) => void) | null = null
+
+/** Notified when a managed endpoint is deleted outside the UI's own actions. */
+export function setManagedDeletionListener(fn: ((endpointId: string) => void) | null) {
+  deletionListener = fn
+}
+
+function scheduleManagedDeletion(apiKey: string) {
+  if (idleTimer) clearTimeout(idleTimer)
+  idleTimer = setTimeout(() => {
+    void deleteManagedEndpoint(apiKey)
+  }, getManagedIdleMinutes() * 60_000)
+}
+
+/**
+ * Returns the live managed endpoint id, creating the endpoint on
+ * first use. Every call counts as activity and re-arms the idle
+ * auto-delete timer.
+ */
+export async function ensureManagedEndpoint(apiKey: string): Promise<string> {
+  lastApiKey = apiKey
+  const stored = readManagedEndpoint()
+  if (stored) {
+    writeManagedEndpoint({ ...stored, lastUsedAt: Date.now() })
+    scheduleManagedDeletion(apiKey)
+    return stored.endpointId
+  }
+  if (!ensureInFlight) {
+    ensureInFlight = (async () => {
+      const endpointId = await createRunpodEndpoint(apiKey)
+      const now = Date.now()
+      writeManagedEndpoint({ endpointId, createdAt: now, lastUsedAt: now })
+      scheduleManagedDeletion(apiKey)
+      return endpointId
+    })().finally(() => { ensureInFlight = null })
+  }
+  return ensureInFlight
+}
+
+/** Deletes the managed endpoint now (idle timer, manual End, cleanup). */
+export async function deleteManagedEndpoint(apiKey: string, keepalive = false): Promise<void> {
+  if (idleTimer) { clearTimeout(idleTimer); idleTimer = null }
+  const stored = readManagedEndpoint()
+  if (!stored) return
+  writeManagedEndpoint(null)
+  const ok = await deleteRunpodEndpoint(apiKey, stored.endpointId, keepalive)
+  if (ok) deletionListener?.(stored.endpointId)
+  else if (!keepalive) {
+    // Deletion failed (offline?): keep the record so the next launch
+    // cleanup can retry instead of leaking the endpoint silently.
+    writeManagedEndpoint(stored)
+  }
+}
+
+/**
+ * Deletes a leftover managed endpoint whose idle budget already
+ * expired while the app was closed. Returns true when one was cleaned.
+ */
+export async function cleanupStaleManagedEndpoint(apiKey: string): Promise<boolean> {
+  lastApiKey = apiKey
+  const stored = readManagedEndpoint()
+  if (!stored) return false
+  if (Date.now() - stored.lastUsedAt < getManagedIdleMinutes() * 60_000) return false
+  await deleteManagedEndpoint(apiKey)
+  return readManagedEndpoint() === null
+}
+
+// Note: there is deliberately no tab-close deletion. A closed tab's
+// endpoint goes stale after the idle budget and is removed by
+// cleanupStaleManagedEndpoint on the next launch; deleting eagerly on
+// pagehide would also kill endpoints the user still counts as live
+// when the delete itself races the unload and cannot be confirmed.
+
 /**
  * Submits a Qwen Image Edit job to the user's RunPod Serverless
  * endpoint and resolves with the result as a Blob.
  */
 export async function runpodEdit(req: RunPodEditRequest): Promise<Blob> {
   const { apiKey, endpointId, prompt, images } = req
-  const unetName = req.unetName ?? RUNPOD_EDIT_MODELS[0].unet
+  const model = RUNPOD_EDIT_MODELS.find((m) => m.value === req.model) ?? RUNPOD_EDIT_MODELS[0]
   const uploads = images.map((img, i) => dataUrlParts(img, i))
-  const workflow = buildQwenEditWorkflow(prompt, uploads.map((u) => u.name), unetName)
+  const imageNames = uploads.map((u) => u.name)
+  const workflow = model.family === 'qwen21'
+    ? buildQwen21Workflow(prompt, imageNames, model)
+    : buildQwenEditWorkflow(prompt, imageNames, model.unet)
   const headers = { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' }
 
   const submitRes = await fetch(`${API_BASE}/${endpointId}/run`, {

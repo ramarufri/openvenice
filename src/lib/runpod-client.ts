@@ -35,7 +35,7 @@ export interface RunPodEditModel {
 
 export const RUNPOD_EDIT_MODELS: RunPodEditModel[] = [
   { value: 'qwen-image-edit-2509', label: 'Qwen Image Edit 2509 (fp8)', unet: 'qwen_image_edit_2509_fp8_e4m3fn.safetensors' },
-  { value: 'qwen-image-edit-2511', label: 'Qwen Image Edit 2511 (fp8)', unet: 'qwen_image_edit_2511_fp8_e4m3fn.safetensors' },
+  { value: 'qwen-image-edit-2511', label: 'Qwen Image Edit 2511 (fp8)', unet: 'qwen_image_edit_2511_fp8mixed.safetensors' },
 ]
 
 const CLIP_NAME = 'qwen_2.5_vl_7b_fp8_scaled.safetensors'

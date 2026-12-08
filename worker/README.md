@@ -4,21 +4,22 @@ OpenVenice の画像ツールで「RunPod」を選んだときに使う、Server
 
 ## なぜカスタムイメージが必要か
 
-標準の `runpod/worker-comfyui:5.11.0-base` は ComfyUI 0.34.0 を同梱していますが、
+標準の worker-comfyui（5.11.0）は ComfyUI 0.34.0 を同梱していますが、
 Qwen-Image 2.1 のノード `TextEncodeQwenImage21` は ComfyUI 0.37.0 以降にしかありません。
-`worker/Dockerfile` は標準ワーカー（ハンドラ・起動スクリプト・モデルパス設定）をそのまま使い、
-ComfyUI だけを 0.47.4 に上げます。Qwen Image Edit 2509 / 2511 は標準イメージでも動きますが、
-2.1 はこのイメージが必要です。
+そこで、公式の [runpod-workers/worker-comfyui](https://github.com/runpod-workers/worker-comfyui) のソース（5.11.0）を、
+ComfyUI だけ 0.47.4 に変えてビルドします（ハンドラ・起動スクリプト・モデルパス設定は公式のまま）。
+Docker Hub の `runpod/worker-comfyui:5.11.0-base` は公開されていないため、ソースからビルドしています。
+Qwen Image Edit 2509 / 2511 は標準イメージでも動きますが、2.1 はこのイメージが必要です。
 
 ## 手順
 
 ### 1. イメージをビルドする（GitHub Actions）
 
-`.github/workflows/worker-image.yml` が `worker/` の変更を master に push したとき（または Actions 画面から手動実行したとき）に
+`.github/workflows/worker-image.yml` が、このワークフローの変更を master に push したとき（または Actions 画面から手動実行したとき）に
 イメージをビルドし、`ghcr.io/ramarufri/openvenice-worker` に push します。RunPod の GitHub 連携は使いません。
 
 1. フォークしたリポジトリでは Actions が最初は無効なので、GitHub の **Actions** タブで有効にする。
-2. Actions → `worker-image` → **Run workflow** で実行する（初回は 20〜40 分ほど）。
+2. Actions → `worker-image` → **Run workflow** で実行する（30〜60 分ほど）。
 3. 初回の push 後、GitHub のプロフィール → **Packages** → `openvenice-worker` → Package settings で
    Visibility を **Public** にする（非公開のままだと RunPod がイメージを取得できない）。
 4. 使うイメージは `ghcr.io/ramarufri/openvenice-worker:comfyui-<バージョン>`（例 `comfyui-0.47.4`）。
@@ -34,7 +35,9 @@ RunPod コンソールの GitHub 連携（Serverless → New Endpoint → GitHub
 
 ### 3. モデルファイルを Network Volume に置く
 
-Network Volume（`RUNPOD_VOLUME_ID`、EU-RO-1）に、下のファイル名のまま置きます。
+Network Volume（`RUNPOD_VOLUME_ID`、EU-RO-1）に、下のフォルダとファイル名のまま置きます。
+ワーカーが読むのは `models/unet/`・`models/clip/`・`models/vae/`・`models/loras/` など
+（公式の `src/extra_model_paths.yaml`）で、`models/diffusion_models/` や `models/text_encoders/` は読まれません。
 ワーカーからは `/runpod-volume/models/...`、ボリュームを付けた Pod からは `/workspace/models/...` に見えます。
 ファイル名はコード（`RUNPOD_EDIT_MODELS`）と完全に一致している必要があります。
 
@@ -42,8 +45,8 @@ Network Volume（`RUNPOD_VOLUME_ID`、EU-RO-1）に、下のファイル名の�
 
 | フォルダ | ファイル名 |
 |---|---|
-| `models/diffusion_models/` | `qwen-image-2.1-step90000-FP8-comfy.safetensors` |
-| `models/text_encoders/` | `qwen3vl_8b_int8_convrot.safetensors` |
+| `models/unet/` | `qwen-image-2.1-step90000-FP8-comfy.safetensors` |
+| `models/clip/` | `qwen3vl_8b_int8_convrot.safetensors` |
 | `models/vae/` | `qwen_image_2.1_vae_bf16.safetensors` |
 | `models/loras/` | `chatrlabs-omni-turbo-8step-fp32.safetensors`（Turbo のみ） |
 
@@ -51,9 +54,9 @@ Network Volume（`RUNPOD_VOLUME_ID`、EU-RO-1）に、下のファイル名の�
 
 | フォルダ | ファイル名 |
 |---|---|
-| `models/diffusion_models/` | `qwen_image_edit_2509_fp8_e4m3fn.safetensors` |
-| `models/diffusion_models/` | `qwen_image_edit_2511_fp8mixed.safetensors` |
-| `models/text_encoders/` | `qwen_2.5_vl_7b_fp8_scaled.safetensors` |
+| `models/unet/` | `qwen_image_edit_2509_fp8_e4m3fn.safetensors` |
+| `models/unet/` | `qwen_image_edit_2511_fp8mixed.safetensors` |
+| `models/clip/` | `qwen_2.5_vl_7b_fp8_scaled.safetensors` |
 | `models/vae/` | `qwen_image_vae.safetensors` |
 
 置き方の例：ボリュームを付けた安い CPU/GPU Pod を一時的に作り、`wget` や `huggingface-cli download` で上のフォルダに保存してから Pod を削除する。
@@ -70,5 +73,6 @@ OpenVenice の画像ツールで RunPod を選び、2.1 のモデルで 1 枚編
 ## 注意
 
 - `worker-image` ブランチは古い master から分かれているため、ブランチごとマージしないこと
-  （自動エンドポイント作成・削除の機能が消える）。Dockerfile はこのディレクトリに取り込み済み。
-- ComfyUI のバージョンを変えるときは `worker/Dockerfile` の `COMFYUI_VERSION` を変更して、手順 1 から再ビルドする。
+  （自動エンドポイント作成・削除の機能が消える）。
+- ComfyUI のバージョンを変えるときは `.github/workflows/worker-image.yml` の `COMFYUI_VERSION` を変更する。
+  master に入ると自動で再ビルドされる。新しいタグ（`comfyui-<バージョン>`）でテンプレートを差し替える。

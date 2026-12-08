@@ -1,15 +1,26 @@
-# Builds the RunPod ComfyUI worker (worker/Dockerfile) and pushes it to
-# GitHub Container Registry, so RunPod can pull it without the RunPod
-# GitHub integration. Image: ghcr.io/<owner>/openvenice-worker
+# Builds the RunPod ComfyUI worker and pushes it to GitHub Container
+# Registry, so RunPod can pull it without the RunPod GitHub integration.
+# Image: ghcr.io/<owner>/openvenice-worker
+#
+# The image is built from the upstream runpod-workers/worker-comfyui
+# source at a pinned release, with a newer ComfyUI than that release
+# ships (Qwen-Image 2.1 needs ComfyUI >= 0.37). Building from source
+# avoids depending on a published Docker Hub tag (5.11.0-base was never
+# pushed). The upstream Dockerfile installs ComfyUI's dependencies into
+# the launch venv and runs a CPU startup smoke test, so a broken
+# dependency set fails here, not on a live worker.
 name: worker-image
 
 on:
   push:
     branches: [master]
     paths:
-      - 'worker/**'
       - '.github/workflows/worker-image.yml'
   workflow_dispatch:
+
+env:
+  WORKER_COMFYUI_REF: '5.11.0'
+  COMFYUI_VERSION: '0.47.4'
 
 permissions:
   contents: read
@@ -20,25 +31,29 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
-      # The worker-comfyui base image (CUDA + torch) is large; the stock
-      # runner only has ~14 GB free, so drop preinstalled toolchains first.
+      # CUDA + torch layers are large; the stock runner only has ~14 GB
+      # free, so drop preinstalled toolchains first.
       - name: Free disk space
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
           sudo docker image prune --all --force
           df -h /
 
-      - uses: actions/checkout@v4
+      - name: Check out worker-comfyui ${{ env.WORKER_COMFYUI_REF }}
+        uses: actions/checkout@v5
+        with:
+          repository: runpod-workers/worker-comfyui
+          ref: ${{ env.WORKER_COMFYUI_REF }}
+          path: upstream
 
       - name: Image name
         id: meta
         run: |
           owner="$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')"
-          version="$(sed -n 's/^ARG COMFYUI_VERSION=//p' worker/Dockerfile)"
           image="ghcr.io/${owner}/openvenice-worker"
           {
             echo "image=${image}"
-            echo "tags=${image}:latest,${image}:comfyui-${version},${image}:${GITHUB_SHA::7}"
+            echo "tags=${image}:latest,${image}:comfyui-${COMFYUI_VERSION},${image}:${GITHUB_SHA::7}"
           } >> "$GITHUB_OUTPUT"
 
       - uses: docker/setup-buildx-action@v3
@@ -51,9 +66,13 @@ jobs:
 
       - uses: docker/build-push-action@v6
         with:
-          context: worker
-          file: worker/Dockerfile
+          context: upstream
+          file: upstream/Dockerfile
+          target: base
           platforms: linux/amd64
+          build-args: |
+            COMFYUI_VERSION=${{ env.COMFYUI_VERSION }}
+            CUDA_VERSION_FOR_COMFY=12.8
           push: true
           tags: ${{ steps.meta.outputs.tags }}
 

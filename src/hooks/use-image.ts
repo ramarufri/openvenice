@@ -7,7 +7,9 @@ export function useImageGenerate() {
     mutationFn: (req: ImageGenerateRequest) =>
       venice<ImageGenerateResponse>('/image/generate', {
         method: 'POST',
-        body: JSON.stringify(req),
+        // safe_mode off, matching the edit tools: without the field the
+        // API key's safeMode setting decides, and older keys default on.
+        body: JSON.stringify({ ...req, safe_mode: false }),
       }),
   })
 }

@@ -1,0 +1,70 @@
+# RunPod ワーカー（Qwen-Image 2.1 対応）
+
+OpenVenice の画像ツールで「RunPod」を選んだときに使う、Serverless ワーカーのイメージと準備の手順です。
+
+## なぜカスタムイメージが必要か
+
+標準の `runpod/worker-comfyui:5.11.0-base` は ComfyUI 0.34.0 を同梱していますが、
+Qwen-Image 2.1 のノード `TextEncodeQwenImage21` は ComfyUI 0.37.0 以降にしかありません。
+`worker/Dockerfile` は標準ワーカー（ハンドラ・起動スクリプト・モデルパス設定）をそのまま使い、
+ComfyUI だけを 0.47.4 に上げます。Qwen Image Edit 2509 / 2511 は標準イメージでも動きますが、
+2.1 はこのイメージが必要です。
+
+## 手順
+
+### 1. イメージをビルドする（RunPod コンソール）
+
+1. RunPod コンソール → Settings → Connections で GitHub を接続し、`ramarufri/openvenice` へのアクセスを許可する。
+2. Serverless → New Endpoint → **GitHub Repo** を選び、次を指定する。
+   - Repository: `ramarufri/openvenice`
+   - Branch: `master`
+   - Dockerfile Path: `worker/Dockerfile`
+3. ビルドが終わると `registry.runpod.net/...` のイメージ名が表示される。これを控える。
+   （このとき作られたエンドポイントは不要なら削除してよい。使うのはイメージだけ）
+
+### 2. テンプレートのイメージを差し替える
+
+アプリが自動作成するエンドポイントは、テンプレート `RUNPOD_TEMPLATE_ID`（`src/lib/runpod-client.ts`）から作られます。
+このテンプレートの Container Image を手順 1 のイメージに変更します。
+既存のエンドポイント（手動で作ったもの）を使う場合は、そのエンドポイントのイメージも同じものに更新します。
+
+### 3. モデルファイルを Network Volume に置く
+
+Network Volume（`RUNPOD_VOLUME_ID`、EU-RO-1）に、下のファイル名のまま置きます。
+ワーカーからは `/runpod-volume/models/...`、ボリュームを付けた Pod からは `/workspace/models/...` に見えます。
+ファイル名はコード（`RUNPOD_EDIT_MODELS`）と完全に一致している必要があります。
+
+**Qwen-Image 2.1 UC Omni / Omni Turbo**
+
+| フォルダ | ファイル名 |
+|---|---|
+| `models/diffusion_models/` | `qwen-image-2.1-step90000-FP8-comfy.safetensors` |
+| `models/text_encoders/` | `qwen3vl_8b_int8_convrot.safetensors` |
+| `models/vae/` | `qwen_image_2.1_vae_bf16.safetensors` |
+| `models/loras/` | `chatrlabs-omni-turbo-8step-fp32.safetensors`（Turbo のみ） |
+
+**Qwen Image Edit 2509 / 2511**（Hugging Face の Comfy-Org 配布物）
+
+| フォルダ | ファイル名 |
+|---|---|
+| `models/diffusion_models/` | `qwen_image_edit_2509_fp8_e4m3fn.safetensors` |
+| `models/diffusion_models/` | `qwen_image_edit_2511_fp8mixed.safetensors` |
+| `models/text_encoders/` | `qwen_2.5_vl_7b_fp8_scaled.safetensors` |
+| `models/vae/` | `qwen_image_vae.safetensors` |
+
+置き方の例：ボリュームを付けた安い CPU/GPU Pod を一時的に作り、`wget` や `huggingface-cli download` で上のフォルダに保存してから Pod を削除する。
+
+### 4. 動作確認
+
+OpenVenice の画像ツールで RunPod を選び、2.1 のモデルで 1 枚編集する。
+初回はワーカーの起動とモデル読み込みで数分かかります。
+失敗したら RunPod コンソールのエンドポイントのログで次を確認します。
+
+- `TextEncodeQwenImage21` が見つからない → イメージが手順 1 のものになっていない
+- モデルファイルが見つからない → 手順 3 のフォルダかファイル名が違う
+
+## 注意
+
+- `worker-image` ブランチは古い master から分かれているため、ブランチごとマージしないこと
+  （自動エンドポイント作成・削除の機能が消える）。Dockerfile はこのディレクトリに取り込み済み。
+- ComfyUI のバージョンを変えるときは `worker/Dockerfile` の `COMFYUI_VERSION` を変更して、手順 1 から再ビルドする。

@@ -12,15 +12,19 @@ ComfyUI だけを 0.47.4 に上げます。Qwen Image Edit 2509 / 2511 は標準
 
 ## 手順
 
-### 1. イメージをビルドする（RunPod コンソール）
+### 1. イメージをビルドする（GitHub Actions）
 
-1. RunPod コンソール → Settings → Connections で GitHub を接続し、`ramarufri/openvenice` へのアクセスを許可する。
-2. Serverless → New Endpoint → **GitHub Repo** を選び、次を指定する。
-   - Repository: `ramarufri/openvenice`
-   - Branch: `master`
-   - Dockerfile Path: `worker/Dockerfile`
-3. ビルドが終わると `registry.runpod.net/...` のイメージ名が表示される。これを控える。
-   （このとき作られたエンドポイントは不要なら削除してよい。使うのはイメージだけ）
+`.github/workflows/worker-image.yml` が `worker/` の変更を master に push したとき（または Actions 画面から手動実行したとき）に
+イメージをビルドし、`ghcr.io/ramarufri/openvenice-worker` に push します。RunPod の GitHub 連携は使いません。
+
+1. フォークしたリポジトリでは Actions が最初は無効なので、GitHub の **Actions** タブで有効にする。
+2. Actions → `worker-image` → **Run workflow** で実行する（初回は 20〜40 分ほど）。
+3. 初回の push 後、GitHub のプロフィール → **Packages** → `openvenice-worker` → Package settings で
+   Visibility を **Public** にする（非公開のままだと RunPod がイメージを取得できない）。
+4. 使うイメージは `ghcr.io/ramarufri/openvenice-worker:comfyui-<バージョン>`（例 `comfyui-0.47.4`）。
+
+RunPod コンソールの GitHub 連携（Serverless → New Endpoint → GitHub Repo）でビルドする方法もありますが、
+アカウント連携に失敗する場合があるためこちらを標準にしています。
 
 ### 2. テンプレートのイメージを差し替える
 

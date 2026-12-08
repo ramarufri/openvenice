@@ -323,6 +323,9 @@ export const RUNPOD_DATACENTER_ID = 'EU-RO-1'
  */
 export const RUNPOD_GPU_POOLS = ['ADA_24', 'BLACKWELL_32', 'AMPERE_24']
 
+/** Lowest host CUDA version the worker image (cu130 torch) runs on. */
+export const RUNPOD_MIN_CUDA = '13.0'
+
 const MANAGED_STORAGE_KEY = 'runpod-managed-endpoint'
 const MANAGED_CONFIG_KEY = 'runpod-managed-config'
 export const DEFAULT_MANAGED_IDLE_MINUTES = 10
@@ -385,7 +388,9 @@ export async function createRunpodEndpoint(apiKey: string): Promise<string> {
       templateId: RUNPOD_TEMPLATE_ID,
       scaling: { type: 'QUEUE_DELAY', queueDelay: 4 },
       workers: { min: 0, max: 1, idleTimeout: 60 },
-      gpu: { pools: RUNPOD_GPU_POOLS, count: 1 },
+      // The worker image uses a CUDA 13 (cu130) torch build, which needs a
+      // host driver >= 580; older hosts would fail CUDA init at startup.
+      gpu: { pools: RUNPOD_GPU_POOLS, count: 1, minCudaVersion: RUNPOD_MIN_CUDA },
       mounts: { network: [{ volumeId: RUNPOD_VOLUME_ID }] },
       dataCenterIds: [RUNPOD_DATACENTER_ID],
     }),

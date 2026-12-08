@@ -32,6 +32,7 @@
  */
 import { venice, veniceBlob } from './venice-client'
 import { falEdit } from './fal-client'
+import { runpodEdit } from './runpod-client'
 import type { ChatCompletionResponse, ChatMessage, ContentPart } from '../types/venice'
 
 export type AgentEvent =
@@ -51,10 +52,13 @@ export interface AgentEditParams {
   userPrompt: string
   /** Source images as data URLs; the first is the base image. */
   images: string[]
-  provider: 'venice' | 'fal'
+  provider: 'venice' | 'fal' | 'runpod'
   veniceEditModel?: string
   falModel?: string
   falApiKey?: string
+  runpodApiKey?: string
+  runpodEndpointId?: string
+  runpodUnet?: string
   /** Total edit attempts allowed, including the first. */
   maxAttempts: number
   /** Review score (0-100) at or above which the loop stops. */
@@ -273,7 +277,13 @@ async function revisePromptAfterError(params: AgentEditParams, failedPrompt: str
 }
 
 function executeEdit(params: AgentEditParams, prompt: string): Promise<Blob> {
-  const { provider, images, veniceEditModel, falModel, falApiKey, signal } = params
+  const { provider, images, veniceEditModel, falModel, falApiKey, runpodApiKey, runpodEndpointId, runpodUnet, signal } = params
+  if (provider === 'runpod') {
+    if (!runpodApiKey || !runpodEndpointId) throw new Error('Add your RunPod API key and endpoint ID first')
+    // runpodEdit has no AbortSignal support; the loop checks the
+    // signal between steps, so a stop takes effect after the edit.
+    return runpodEdit({ apiKey: runpodApiKey, endpointId: runpodEndpointId, prompt, images, unetName: runpodUnet })
+  }
   if (provider === 'fal') {
     if (!falModel) throw new Error('No fal.ai model selected')
     if (!falApiKey) throw new Error('Add your fal.ai API key first')

@@ -260,6 +260,27 @@ async function runpodError(res: Response): Promise<Error> {
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
+/** HTTP statuses worth retrying while polling (rate limit, relay/upstream hiccups). */
+const TRANSIENT_STATUS = new Set([408, 429, 500, 502, 503, 504])
+
+/**
+ * Waits for the next poll, but wakes early when the page becomes visible
+ * again, so a phone that was locked mid-job picks the result up at once.
+ */
+function waitForNextPoll(ms: number): Promise<void> {
+  if (typeof document === 'undefined') return sleep(ms) as Promise<void>
+  return new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(timer)
+      document.removeEventListener('visibilitychange', onVisible)
+      resolve()
+    }
+    const onVisible = () => { if (document.visibilityState === 'visible') done() }
+    const timer = setTimeout(done, ms)
+    document.addEventListener('visibilitychange', onVisible)
+  })
+}
+
 function base64ToBlob(base64: string, mime = 'image/png'): Blob {
   const bin = atob(base64)
   const bytes = new Uint8Array(bin.length)
@@ -492,12 +513,27 @@ export async function runpodEdit(req: RunPodEditRequest): Promise<Blob> {
   const deadline = Date.now() + POLL_TIMEOUT_MS
   let lastStatus = 'IN_QUEUE'
   for (;;) {
-    const statusRes = await fetch(jobUrl(`/${endpointId}/status/${submitted.id}`), { headers })
-    if (!statusRes.ok) throw await runpodError(statusRes)
-    const job = (await statusRes.json()) as {
-      status?: string
-      error?: string
-      output?: { images?: JobOutputImage[] }
+    // A status check that fails in transit (phone screen off, app in the
+    // background, network switch) must not abandon the job: it keeps
+    // running on RunPod and its result is kept for 30 minutes. Treat
+    // network errors and transient HTTP errors as "check again".
+    let job: { status?: string; error?: string; output?: { images?: JobOutputImage[] } }
+    try {
+      const statusRes = await fetch(jobUrl(`/${endpointId}/status/${submitted.id}`), { headers })
+      if (!statusRes.ok) {
+        if (TRANSIENT_STATUS.has(statusRes.status) && Date.now() <= deadline) {
+          await waitForNextPoll(POLL_INTERVAL_MS)
+          continue
+        }
+        throw await runpodError(statusRes)
+      }
+      job = await statusRes.json()
+    } catch (err) {
+      if (err instanceof TypeError && Date.now() <= deadline) {
+        await waitForNextPoll(POLL_INTERVAL_MS)
+        continue
+      }
+      throw err
     }
     if (job.status) lastStatus = job.status
     if (job.status === 'COMPLETED') {
@@ -515,6 +551,6 @@ export async function runpodEdit(req: RunPodEditRequest): Promise<Blob> {
     if (Date.now() > deadline) {
       throw new Error(`RunPod edit timed out after 15 minutes (last status ${lastStatus}). A cold worker can take minutes to start; check the endpoint in the RunPod console.`)
     }
-    await sleep(POLL_INTERVAL_MS)
+    await waitForNextPoll(POLL_INTERVAL_MS)
   }
 }

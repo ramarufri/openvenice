@@ -76,6 +76,80 @@ export const RUNPOD_EDIT_MODELS: RunPodEditModel[] = [
   { value: 'qwen-image-edit-2511', label: 'Qwen Image Edit 2511 (fp8)', family: 'edit', unet: 'qwen_image_edit_2511_fp8mixed.safetensors' },
 ]
 
+/** An optional LoRA the user can stack on the qwen21 models. */
+export interface RunPodExtraLora {
+  value: string
+  label: string
+  /** Filename as it must exist in models/loras on the endpoint's volume. */
+  file: string
+  defaultStrength: number
+  /**
+   * The author's recommended sampler/scheduler, used on the non-Turbo
+   * model when this LoRA is on (Turbo keeps the sampler its distillation
+   * LoRA was made for).
+   */
+  sampler?: string
+  scheduler?: string
+}
+
+/**
+ * LoRAs available on the volume for Qwen-Image 2.1 (see worker/README.md).
+ * They are trained for 2.1 and are not applied to the Edit 2509/2511 graph.
+ */
+export const RUNPOD_EXTRA_LORAS: RunPodExtraLora[] = [
+  {
+    // "NSFW LORA | Qwen Image 2.1" v2.0 by TheseAlpacas (Civitai model
+    // 2958918, version 3357315); author recommends 0.8, er_sde + beta.
+    value: 'thesealpacas-v2',
+    label: 'TheseAlpacas V2',
+    file: 'NSFW_Qwen_by_TheseAlpacas_V2.safetensors',
+    defaultStrength: 0.8,
+    sampler: 'er_sde',
+    scheduler: 'beta',
+  },
+]
+
+export interface ExtraLoraSetting { enabled: boolean; strength: number }
+
+const EXTRA_LORA_KEY = 'runpod-extra-loras'
+
+function clampStrength(n: number): number {
+  return Math.min(2, Math.max(0, Math.round(n * 100) / 100))
+}
+
+/** The user's per-LoRA on/off and strength, kept in this browser. */
+export function getExtraLoraSettings(): Record<string, ExtraLoraSetting> {
+  let stored: Record<string, Partial<ExtraLoraSetting>> = {}
+  try { stored = JSON.parse(localStorage.getItem(EXTRA_LORA_KEY) ?? '{}') } catch { /* defaults */ }
+  const out: Record<string, ExtraLoraSetting> = {}
+  for (const l of RUNPOD_EXTRA_LORAS) {
+    const s = stored[l.value] ?? {}
+    out[l.value] = {
+      enabled: s.enabled === true,
+      strength: typeof s.strength === 'number' && Number.isFinite(s.strength) ? clampStrength(s.strength) : l.defaultStrength,
+    }
+  }
+  return out
+}
+
+export function setExtraLoraSetting(value: string, patch: Partial<ExtraLoraSetting>): Record<string, ExtraLoraSetting> {
+  const all = getExtraLoraSettings()
+  if (!all[value]) return all
+  const next = { ...all[value], ...patch }
+  next.strength = clampStrength(next.strength)
+  all[value] = next
+  try { localStorage.setItem(EXTRA_LORA_KEY, JSON.stringify(all)) } catch { /* noop */ }
+  return all
+}
+
+/** Enabled extra LoRAs with their strengths, in catalogue order. */
+export function activeExtraLoras(): { lora: RunPodExtraLora; strength: number }[] {
+  const settings = getExtraLoraSettings()
+  return RUNPOD_EXTRA_LORAS
+    .filter((l) => settings[l.value]?.enabled && settings[l.value].strength > 0)
+    .map((l) => ({ lora: l, strength: settings[l.value].strength }))
+}
+
 const CLIP_NAME = 'qwen_2.5_vl_7b_fp8_scaled.safetensors'
 const VAE_NAME = 'qwen_image_vae.safetensors'
 
@@ -141,7 +215,12 @@ export function buildQwenEditWorkflow(prompt: string, imageNames: string[], unet
  * node's `values.a`). Needs ComfyUI >= 0.37 on the worker; verified on
  * 0.47.4 (worker/README.md).
  */
-export function buildQwen21Workflow(prompt: string, imageNames: string[], model: RunPodEditModel): Workflow {
+export function buildQwen21Workflow(
+  prompt: string,
+  imageNames: string[],
+  model: RunPodEditModel,
+  extraLoras: { lora: RunPodExtraLora; strength: number }[] = [],
+): Workflow {
   const wf: Workflow = {
     '1': { class_type: 'UNETLoader', inputs: { unet_name: model.unet, weight_dtype: 'default' } },
     '3': { class_type: 'CLIPLoader', inputs: { clip_name: model.clip ?? '', type: 'qwen_image', device: 'default' } },
@@ -152,6 +231,15 @@ export function buildQwen21Workflow(prompt: string, imageNames: string[], model:
     wf['2'] = { class_type: 'LoraLoaderModelOnly', inputs: { model: modelRef, lora_name: model.lora, strength_model: 1 } }
     modelRef = ['2', 0]
   }
+  // Extra LoRAs chain after the Turbo LoRA (node ids 5, 6, …).
+  extraLoras.forEach(({ lora, strength }, i) => {
+    const id = String(5 + i)
+    wf[id] = { class_type: 'LoraLoaderModelOnly', inputs: { model: modelRef, lora_name: lora.file, strength_model: strength } }
+    modelRef = [id, 0]
+  })
+  // Turbo keeps euler/simple; otherwise follow the first enabled LoRA's
+  // recommended sampler, if it names one.
+  const recommended = model.lora ? undefined : extraLoras.find((e) => e.lora.sampler)?.lora
   const encodeInputs: Record<string, unknown> = {
     clip: ['3', 0],
     vae: ['4', 0],
@@ -195,8 +283,8 @@ export function buildQwen21Workflow(prompt: string, imageNames: string[], model:
       seed: Math.floor(Math.random() * 2 ** 31),
       steps: model.steps ?? 35,
       cfg: model.cfg ?? 5,
-      sampler_name: 'euler',
-      scheduler: 'simple',
+      sampler_name: recommended?.sampler ?? 'euler',
+      scheduler: recommended?.scheduler ?? 'simple',
       positive: ['20', 0],
       negative: ['20', 1],
       latent_image: ['20', 2],
@@ -502,7 +590,7 @@ export async function runpodEdit(req: RunPodEditRequest): Promise<Blob> {
   const uploads = shrunk.map((img, i) => dataUrlParts(img, i))
   const imageNames = uploads.map((u) => u.name)
   const workflow = model.family === 'qwen21'
-    ? buildQwen21Workflow(prompt, imageNames, model)
+    ? buildQwen21Workflow(prompt, imageNames, model, activeExtraLoras())
     : buildQwenEditWorkflow(prompt, imageNames, model.unet)
   const headers = { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' }
 

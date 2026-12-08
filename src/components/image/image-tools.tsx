@@ -5,7 +5,7 @@ import { runAgentEdit, type AgentEvent } from '../../lib/prompt-agent'
 import { useImageEdit, useImageMultiEdit, useImageUpscale, useBackgroundRemove } from '../../hooks/use-image-tools'
 import { useFalImageEdit } from '../../hooks/use-fal'
 import { useRunPodImageEdit } from '../../hooks/use-runpod'
-import { cleanupStaleManagedEndpoint, deleteManagedEndpoint, getManagedIdleMinutes, RUNPOD_EDIT_MODELS, setManagedDeletionListener, setManagedIdleMinutes } from '../../lib/runpod-client'
+import { cleanupStaleManagedEndpoint, deleteManagedEndpoint, getExtraLoraSettings, getManagedIdleMinutes, RUNPOD_EDIT_MODELS, RUNPOD_EXTRA_LORAS, setExtraLoraSetting, setManagedDeletionListener, setManagedIdleMinutes } from '../../lib/runpod-client'
 import { useModels } from '../../hooks/use-models'
 import type { ImageConstraints } from '../../types/venice'
 import { useBlobUrl } from '../../hooks/use-blob-url'
@@ -68,6 +68,9 @@ export function ImageTools() {
   const isFal = provider === 'fal'
   const isRunpod = provider === 'runpod'
   const [runpodModel, setRunpodModel] = useState(RUNPOD_EDIT_MODELS[0].value)
+  const [extraLoras, setExtraLoras] = useState(getExtraLoraSettings)
+  const runpodModelIs21 = RUNPOD_EDIT_MODELS.find((m) => m.value === runpodModel)?.family === 'qwen21'
+  const runpodModelIsTurbo = Boolean(RUNPOD_EDIT_MODELS.find((m) => m.value === runpodModel)?.lora)
   const [runpodKeyInput, setRunpodKeyInput] = useState('')
   const [runpodEndpointInput, setRunpodEndpointInput] = useState('')
   const [runpodIdleInput, setRunpodIdleInput] = useState(() => String(getManagedIdleMinutes()))
@@ -409,6 +412,60 @@ export function ImageTools() {
             ) : isRunpod ? (
               <>
                 <div><Label>Model</Label><Select value={runpodModel} onChange={setRunpodModel} options={RUNPOD_EDIT_MODELS} searchable /></div>
+                {runpodModelIs21 && RUNPOD_EXTRA_LORAS.map((lora) => {
+                  const setting = extraLoras[lora.value]
+                  return (
+                    <div key={lora.value} className="flex flex-col gap-1.5">
+                      <div className="flex items-center justify-between">
+                        <Label>LoRA: {lora.label}</Label>
+                        <button
+                          onClick={() => setExtraLoras(setExtraLoraSetting(lora.value, { enabled: !setting.enabled }))}
+                          aria-label={`Toggle LoRA ${lora.label}`}
+                          className={cn(
+                            'w-8 h-[18px] rounded-full transition-colors relative shrink-0',
+                            setting.enabled ? 'bg-white' : 'bg-white/[0.08]',
+                          )}
+                        >
+                          <div className={cn(
+                            'absolute top-[2px] w-[14px] h-[14px] rounded-full transition-all',
+                            setting.enabled ? 'left-[16px] bg-black' : 'left-[2px] bg-white/30',
+                          )} />
+                        </button>
+                      </div>
+                      {setting.enabled && (
+                        <>
+                          <div className="flex items-center gap-2">
+                            <input
+                              type="range"
+                              min={0}
+                              max={2}
+                              step={0.05}
+                              value={setting.strength}
+                              onChange={(e) => setExtraLoras(setExtraLoraSetting(lora.value, { strength: Number(e.target.value) }))}
+                              aria-label={`${lora.label} strength`}
+                              className="flex-1 accent-white"
+                            />
+                            <input
+                              type="number"
+                              min={0}
+                              max={2}
+                              step={0.05}
+                              value={setting.strength}
+                              onChange={(e) => { const n = Number(e.target.value); if (Number.isFinite(n)) setExtraLoras(setExtraLoraSetting(lora.value, { strength: n })) }}
+                              aria-label={`${lora.label} strength value`}
+                              className="w-16 bg-white/[0.04] border border-white/[0.06] rounded-md px-2 py-1 text-[13px] text-white/85 outline-none focus:border-white/[0.2]"
+                            />
+                          </div>
+                          <p className="text-[12px] text-white/30 leading-relaxed">
+                            {runpodModelIsTurbo
+                              ? `Stacked on the Turbo LoRA (8 steps, euler). The author recommends ${lora.defaultStrength}, 25+ steps with ${lora.sampler ?? 'their sampler'} / ${lora.scheduler ?? 'scheduler'} — pick the non-Turbo 2.1 model for that.`
+                              : `Uses the author's recommended ${lora.sampler ?? 'sampler'} / ${lora.scheduler ?? 'scheduler'} sampling (default strength ${lora.defaultStrength}).`}
+                          </p>
+                        </>
+                      )}
+                    </div>
+                  )
+                })}
                 <div className="flex items-center justify-between">
                   <Label>Auto-manage endpoint</Label>
                   <button

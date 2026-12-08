@@ -32,7 +32,7 @@
  */
 import { venice, veniceBlob } from './venice-client'
 import { falEdit } from './fal-client'
-import { runpodEdit } from './runpod-client'
+import { ensureManagedEndpoint, runpodEdit } from './runpod-client'
 import type { ChatCompletionResponse, ChatMessage, ContentPart } from '../types/venice'
 
 export type AgentEvent =
@@ -58,7 +58,10 @@ export interface AgentEditParams {
   falApiKey?: string
   runpodApiKey?: string
   runpodEndpointId?: string
-  runpodUnet?: string
+  /** When true, the RunPod endpoint is created/deleted automatically. */
+  runpodAutoManage?: boolean
+  /** RunPod model preset value from RUNPOD_EDIT_MODELS. */
+  runpodModel?: string
   /** Total edit attempts allowed, including the first. */
   maxAttempts: number
   /** Review score (0-100) at or above which the loop stops. */
@@ -276,13 +279,20 @@ async function revisePromptAfterError(params: AgentEditParams, failedPrompt: str
   return clampPrompt(cleanPrompt(text), promptLimit)
 }
 
-function executeEdit(params: AgentEditParams, prompt: string): Promise<Blob> {
-  const { provider, images, veniceEditModel, falModel, falApiKey, runpodApiKey, runpodEndpointId, runpodUnet, signal } = params
+async function executeEdit(params: AgentEditParams, prompt: string): Promise<Blob> {
+  const { provider, images, veniceEditModel, falModel, falApiKey, runpodApiKey, runpodModel, signal } = params
   if (provider === 'runpod') {
-    if (!runpodApiKey || !runpodEndpointId) throw new Error('Add your RunPod API key and endpoint ID first')
+    if (!runpodApiKey) throw new Error('Add your RunPod API key first')
+    let endpointId = params.runpodEndpointId
+    if (params.runpodAutoManage) {
+      // Creates the temporary endpoint on first use and re-arms its
+      // idle auto-delete timer on every attempt.
+      endpointId = await ensureManagedEndpoint(runpodApiKey)
+    }
+    if (!endpointId) throw new Error('Add your RunPod API key and endpoint ID first')
     // runpodEdit has no AbortSignal support; the loop checks the
     // signal between steps, so a stop takes effect after the edit.
-    return runpodEdit({ apiKey: runpodApiKey, endpointId: runpodEndpointId, prompt, images, unetName: runpodUnet })
+    return runpodEdit({ apiKey: runpodApiKey, endpointId, prompt, images, model: runpodModel })
   }
   if (provider === 'fal') {
     if (!falModel) throw new Error('No fal.ai model selected')

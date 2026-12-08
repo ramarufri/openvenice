@@ -52,6 +52,14 @@ Network Volume（`RUNPOD_VOLUME_ID`、EU-RO-1）に、下のフォルダとフ�
 | `models/vae/` | `qwen_image_2.1_vae_bf16.safetensors` |
 | `models/loras/` | `chatrlabs-omni-turbo-8step-fp32.safetensors`（Turbo のみ） |
 
+**追加 LoRA（任意、2.1 用）**
+
+アプリの RunPod 設定で 2.1 のモデルを選ぶと、オン／オフと強さを選べます（`RUNPOD_EXTRA_LORAS`）。Edit 2509 / 2511 には適用されません。
+
+| フォルダ | ファイル名 | 内容 |
+|---|---|---|
+| `models/loras/` | `NSFW_Qwen_by_TheseAlpacas_V2.safetensors` | 「NSFW LORA \| Qwen Image 2.1」v2.0（TheseAlpacas、Civitai モデル 2958918 / バージョン 3357315、76 MB）。推奨：強さ 0.8、er_sde + beta、25 ステップ以上 |
+
 **Qwen Image Edit 2509 / 2511**（Hugging Face の Comfy-Org 配布物）
 
 | フォルダ | ファイル名 |

@@ -84,6 +84,17 @@ export const RUNPOD_EDIT_MODELS: RunPodEditModel[] = [
     cfg: 1,
   },
   {
+    value: 'qwen-image-2.1-omni-bf16-turbo-4step',
+    label: 'Qwen Image 2.1 UC Omni BF16 Turbo 4-step',
+    family: 'qwen21',
+    unet: 'qwen-image-2.1-step90000-BF16.safetensors',
+    clip: 'qwen3vl_8b_int8_convrot.safetensors',
+    vae: 'qwen_image_2.1_vae_bf16.safetensors',
+    lora: 'chatrlabs-omni-turbo-4step-fp32.safetensors',
+    steps: 4,
+    cfg: 1,
+  },
+  {
     value: 'qwen-image-2.1-omni-bf16',
     label: 'Qwen Image 2.1 UC Omni BF16 (35 steps)',
     family: 'qwen21',

@@ -116,7 +116,7 @@ export function ImageTools() {
   const agentModel = agentModelChoice || chatSelectedModel || ''
   const isRunpodBrain = agentModel === RUNPOD_CHAT_MODEL_VALUE
   const agentModelInfo = textModels?.find((m) => m.id === agentModel)
-  // The RunPod brain is a vision model (Qwen3-VL-8B), verified on the worker.
+  // The RunPod brain is a vision model (Qwen3-VL-32B), verified on the worker.
   const agentVision = isRunpodBrain || agentModelInfo?.model_spec?.capabilities?.supportsVision === true
   const agentModelOptions = [
     { value: RUNPOD_CHAT_MODEL_VALUE, label: RUNPOD_CHAT_MODEL_LABEL },

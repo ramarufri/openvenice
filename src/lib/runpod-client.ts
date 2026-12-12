@@ -210,6 +210,20 @@ export interface RunPodEditRequest {
   model?: string
 }
 
+export interface RunPodGenerateRequest {
+  apiKey: string
+  endpointId: string
+  prompt: string
+  negativePrompt?: string
+  /** Model preset value from RUNPOD_EDIT_MODELS (qwen21 family only; defaults to the first). */
+  model?: string
+  width: number
+  height: number
+  /** Number of images in one job (EmptyLatentImage batch_size). */
+  variants: number
+  steps: number
+}
+
 type Workflow = Record<string, { class_type: string; inputs: Record<string, unknown> }>
 
 /** Builds the ComfyUI (API format) Qwen Image Edit workflow. */
@@ -340,6 +354,74 @@ export function buildQwen21Workflow(
   }
   wf['36'] = { class_type: 'VAEDecode', inputs: { samples: ['35', 0], vae: ['4', 0] } }
   wf['37'] = { class_type: 'SaveImage', inputs: { images: ['36', 0], filename_prefix: 'openvenice_edit' } }
+  return wf
+}
+
+/**
+ * Builds the ComfyUI (API format) Qwen-Image 2.1 text-to-image workflow,
+ * following the model vendor's t2i example graph: TextEncodeQwenImage21
+ * takes the prompt, a negative prompt and the VAE with no reference
+ * images, and the KSampler latent comes from an EmptyLatentImage sized
+ * to the requested output (the encode node's own latent is for edits).
+ * Verified end-to-end on the worker (2026-12-12): one job with
+ * batch_size 2 returned two images. Needs ComfyUI >= 0.37; verified
+ * on 0.47.4 (worker/README.md).
+ */
+export function buildQwen21GenerateWorkflow(
+  prompt: string,
+  negativePrompt: string,
+  model: RunPodEditModel,
+  width: number,
+  height: number,
+  batchSize: number,
+  steps: number,
+  extraLoras: { lora: RunPodExtraLora; strength: number }[] = [],
+): Workflow {
+  const wf: Workflow = {
+    '1': { class_type: 'UNETLoader', inputs: { unet_name: model.unet, weight_dtype: 'default' } },
+    '3': { class_type: 'CLIPLoader', inputs: { clip_name: model.clip ?? '', type: 'qwen_image', device: 'default' } },
+    '4': { class_type: 'VAELoader', inputs: { vae_name: model.vae ?? '' } },
+  }
+  let modelRef: [string, number] = ['1', 0]
+  if (model.lora) {
+    wf['2'] = { class_type: 'LoraLoaderModelOnly', inputs: { model: modelRef, lora_name: model.lora, strength_model: 1 } }
+    modelRef = ['2', 0]
+  }
+  // Extra LoRAs chain after the Turbo LoRA (node ids 5, 6, …).
+  extraLoras.forEach(({ lora, strength }, i) => {
+    const id = String(5 + i)
+    wf[id] = { class_type: 'LoraLoaderModelOnly', inputs: { model: modelRef, lora_name: lora.file, strength_model: strength } }
+    modelRef = [id, 0]
+  })
+  // Turbo keeps euler/simple; otherwise follow the first enabled LoRA's
+  // recommended sampler, if it names one.
+  const recommended = model.lora ? undefined : extraLoras.find((e) => e.lora.sampler)?.lora
+  wf['20'] = {
+    class_type: 'TextEncodeQwenImage21',
+    inputs: { clip: ['3', 0], vae: ['4', 0], prompt, negative_prompt: negativePrompt, resolution: 1024 },
+  }
+  wf['30'] = { class_type: 'EmptyLatentImage', inputs: { width, height, batch_size: batchSize } }
+  wf['33'] = {
+    class_type: 'ModelSamplingFlux',
+    inputs: { model: modelRef, max_shift: 0.6935483870967742, base_shift: 0.5, width, height },
+  }
+  wf['35'] = {
+    class_type: 'KSampler',
+    inputs: {
+      model: ['33', 0],
+      seed: Math.floor(Math.random() * 2 ** 31),
+      steps,
+      cfg: model.cfg ?? 5,
+      sampler_name: recommended?.sampler ?? 'euler',
+      scheduler: recommended?.scheduler ?? 'simple',
+      positive: ['20', 0],
+      negative: ['20', 1],
+      latent_image: ['30', 0],
+      denoise: 1,
+    },
+  }
+  wf['36'] = { class_type: 'VAEDecode', inputs: { samples: ['35', 0], vae: ['4', 0] } }
+  wf['37'] = { class_type: 'SaveImage', inputs: { images: ['36', 0], filename_prefix: 'openvenice_generate' } }
   return wf
 }
 
@@ -625,20 +707,16 @@ export async function cleanupStaleManagedEndpoint(apiKey: string): Promise<boole
 // when the delete itself races the unload and cannot be confirmed.
 
 /**
- * Submits a Qwen Image Edit job to the user's RunPod Serverless
- * endpoint and resolves with the result as a Blob.
+ * Submits a ComfyUI workflow job to the user's RunPod Serverless
+ * endpoint and resolves with every result image as a Blob.
  */
-export async function runpodEdit(req: RunPodEditRequest): Promise<Blob> {
-  const { apiKey, endpointId, prompt, images } = req
-  const model = RUNPOD_EDIT_MODELS.find((m) => m.value === req.model) ?? RUNPOD_EDIT_MODELS[0]
-  // Shrink first: the relay's request body is capped at 4.5 MB, and the
-  // Qwen encoders resize references to ~1 MP anyway.
-  const shrunk = await Promise.all(images.map((img) => shrinkForRunpod(img)))
-  const uploads = shrunk.map((img, i) => dataUrlParts(img, i))
-  const imageNames = uploads.map((u) => u.name)
-  const workflow = model.family === 'qwen21'
-    ? buildQwen21Workflow(prompt, imageNames, model, activeExtraLoras())
-    : buildQwenEditWorkflow(prompt, imageNames, model.unet)
+async function runJob(
+  apiKey: string,
+  endpointId: string,
+  workflow: Workflow,
+  uploads: { name: string; image: string }[] = [],
+  kind: 'edit' | 'generate' = 'edit',
+): Promise<Blob[]> {
   const headers = { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' }
 
   const submitRes = await fetch(jobUrl(`/${endpointId}/run`), {
@@ -677,20 +755,64 @@ export async function runpodEdit(req: RunPodEditRequest): Promise<Blob> {
     }
     if (job.status) lastStatus = job.status
     if (job.status === 'COMPLETED') {
-      const image = job.output?.images?.[0]
-      if (!image?.data) throw new Error('RunPod returned no image (check the endpoint logs and model files)')
-      if (image.type === 'base64') return base64ToBlob(image.data)
-      // 's3_url' / 'url': data is a downloadable URL.
-      const imgRes = await fetch(image.data)
-      if (!imgRes.ok) throw new Error(`Could not download the RunPod result (HTTP ${imgRes.status})`)
-      return imgRes.blob()
+      const images = (job.output?.images ?? []).filter((img) => img?.data)
+      if (images.length === 0) throw new Error('RunPod returned no image (check the endpoint logs and model files)')
+      return Promise.all(images.map(async (image) => {
+        if (image.type === 'base64') return base64ToBlob(image.data!)
+        // 's3_url' / 'url': data is a downloadable URL.
+        const imgRes = await fetch(image.data!)
+        if (!imgRes.ok) throw new Error(`Could not download the RunPod result (HTTP ${imgRes.status})`)
+        return imgRes.blob()
+      }))
     }
     if (job.status === 'FAILED' || job.status === 'CANCELLED' || job.status === 'TIMED_OUT') {
       throw new Error(job.error ? `RunPod job ${job.status.toLowerCase()}: ${job.error}` : `RunPod job ${job.status.toLowerCase()}`)
     }
     if (Date.now() > deadline) {
-      throw new Error(`RunPod edit timed out after 15 minutes (last status ${lastStatus}). A cold worker can take minutes to start; check the endpoint in the RunPod console.`)
+      throw new Error(`RunPod ${kind} timed out after 15 minutes (last status ${lastStatus}). A cold worker can take minutes to start; check the endpoint in the RunPod console.`)
     }
     await waitForNextPoll(POLL_INTERVAL_MS)
   }
+}
+
+/**
+ * Submits a Qwen Image Edit job to the user's RunPod Serverless
+ * endpoint and resolves with the result as a Blob.
+ */
+export async function runpodEdit(req: RunPodEditRequest): Promise<Blob> {
+  const { apiKey, endpointId, prompt, images } = req
+  const model = RUNPOD_EDIT_MODELS.find((m) => m.value === req.model) ?? RUNPOD_EDIT_MODELS[0]
+  // Shrink first: the relay's request body is capped at 4.5 MB, and the
+  // Qwen encoders resize references to ~1 MP anyway.
+  const shrunk = await Promise.all(images.map((img) => shrinkForRunpod(img)))
+  const uploads = shrunk.map((img, i) => dataUrlParts(img, i))
+  const imageNames = uploads.map((u) => u.name)
+  const workflow = model.family === 'qwen21'
+    ? buildQwen21Workflow(prompt, imageNames, model, activeExtraLoras())
+    : buildQwenEditWorkflow(prompt, imageNames, model.unet)
+  const blobs = await runJob(apiKey, endpointId, workflow, uploads, 'edit')
+  return blobs[0]
+}
+
+/**
+ * Submits a Qwen-Image 2.1 text-to-image job to the user's RunPod
+ * Serverless endpoint and resolves with every generated image as a
+ * Blob (one per variant, from a single batched job).
+ */
+export async function runpodGenerate(req: RunPodGenerateRequest): Promise<Blob[]> {
+  const { apiKey, endpointId, prompt, negativePrompt, width, height, variants, steps } = req
+  const model = RUNPOD_EDIT_MODELS.find((m) => m.value === req.model && m.family === 'qwen21')
+    ?? RUNPOD_EDIT_MODELS.find((m) => m.family === 'qwen21')
+    ?? RUNPOD_EDIT_MODELS[0]
+  const workflow = buildQwen21GenerateWorkflow(
+    prompt,
+    negativePrompt ?? '',
+    model,
+    width,
+    height,
+    Math.max(1, Math.min(4, variants)),
+    steps,
+    activeExtraLoras(),
+  )
+  return runJob(apiKey, endpointId, workflow, [], 'generate')
 }

@@ -1,4 +1,5 @@
 import { useSettingsStore } from '../../stores/settings-store'
+import { RUNPOD_CHAT_MODEL_LABEL, RUNPOD_CHAT_MODEL_VALUE } from '../../lib/runpod-chat'
 import { useModels } from '../../hooks/use-models'
 import { useAuthStore } from '../../stores/auth-store'
 import { Select } from '../ui/select'
@@ -49,7 +50,11 @@ export function Header({ onOpenApiKey, onOpenMobileSidebar }: Props) {
   const modelType = modelTypeMap[activeTab] || 'text'
   const { data: models } = useModels(hasOwnSelector ? undefined : modelType)
   const currentModel = hasOwnSelector ? '' : (selectedModels[activeTab] || models?.[0]?.id || '')
-  const modelOptions = hasOwnSelector ? [] : (models?.map((m) => ({ value: m.id, label: m.model_spec?.name || m.id })) ?? [])
+  const modelOptions = hasOwnSelector
+    ? []
+    : activeTab === 'chat'
+      ? [{ value: RUNPOD_CHAT_MODEL_VALUE, label: RUNPOD_CHAT_MODEL_LABEL }, ...(models?.map((m) => ({ value: m.id, label: m.model_spec?.name || m.id })) ?? [])]
+      : (models?.map((m) => ({ value: m.id, label: m.model_spec?.name || m.id })) ?? [])
 
   return (
     <header className="flex items-center gap-3 h-14 px-3 border-b border-white/[0.05] bg-[#0a0a0c] shrink-0">

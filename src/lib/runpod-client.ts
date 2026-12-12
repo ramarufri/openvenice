@@ -36,13 +36,13 @@ const POLL_TIMEOUT_MS = 900_000
 export interface RunPodEditModel {
   value: string
   label: string
-  /** Workflow family: the Qwen Image Edit graph, or Qwen-Image 2.1. */
-  family: 'edit' | 'qwen21'
+  /** Workflow family: all remaining presets are Qwen-Image 2.1. */
+  family: 'qwen21'
   /** UNET filename as it must exist on the endpoint's volume. */
   unet: string
-  /** Text encoder filename (qwen21 family only; Edit uses the shared one). */
+  /** Text encoder filename. */
   clip?: string
-  /** VAE filename (qwen21 family only; Edit uses the shared one). */
+  /** VAE filename. */
   vae?: string
   /** Optional LoRA stacked on the UNET (qwen21 Turbo). */
   lora?: string
@@ -119,8 +119,6 @@ export const RUNPOD_EDIT_MODELS: RunPodEditModel[] = [
     steps: 35,
     cfg: 5,
   },
-  { value: 'qwen-image-edit-2509', label: 'Qwen Image Edit 2509 (fp8)', family: 'edit', unet: 'qwen_image_edit_2509_fp8_e4m3fn.safetensors' },
-  { value: 'qwen-image-edit-2511', label: 'Qwen Image Edit 2511 (fp8)', family: 'edit', unet: 'qwen_image_edit_2511_fp8mixed.safetensors' },
 ]
 
 /** An optional LoRA the user can stack on the qwen21 models. */
@@ -197,9 +195,6 @@ export function activeExtraLoras(): { lora: RunPodExtraLora; strength: number }[
     .map((l) => ({ lora: l, strength: settings[l.value].strength }))
 }
 
-const CLIP_NAME = 'qwen_2.5_vl_7b_fp8_scaled.safetensors'
-const VAE_NAME = 'qwen_image_vae.safetensors'
-
 export interface RunPodEditRequest {
   apiKey: string
   endpointId: string
@@ -225,44 +220,6 @@ export interface RunPodGenerateRequest {
 }
 
 type Workflow = Record<string, { class_type: string; inputs: Record<string, unknown> }>
-
-/** Builds the ComfyUI (API format) Qwen Image Edit workflow. */
-export function buildQwenEditWorkflow(prompt: string, imageNames: string[], unetName: string): Workflow {
-  const wf: Workflow = {
-    '1': { class_type: 'UNETLoader', inputs: { unet_name: unetName, weight_dtype: 'default' } },
-    '2': { class_type: 'CLIPLoader', inputs: { clip_name: CLIP_NAME, type: 'qwen_image', device: 'default' } },
-    '3': { class_type: 'VAELoader', inputs: { vae_name: VAE_NAME } },
-    '4': { class_type: 'ModelSamplingAuraFlow', inputs: { model: ['1', 0], shift: 3 } },
-  }
-  const encodeInputs: Record<string, unknown> = { clip: ['2', 0], prompt, vae: ['3', 0] }
-  imageNames.forEach((name, i) => {
-    const id = String(10 + i)
-    wf[id] = { class_type: 'LoadImage', inputs: { image: name } }
-    encodeInputs[`image${i + 1}`] = [id, 0]
-  })
-  wf['20'] = { class_type: 'TextEncodeQwenImageEditPlus', inputs: encodeInputs }
-  wf['21'] = { class_type: 'ConditioningZeroOut', inputs: { conditioning: ['20', 0] } }
-  wf['22'] = { class_type: 'GetImageSize', inputs: { image: ['10', 0] } }
-  wf['23'] = { class_type: 'EmptySD3LatentImage', inputs: { width: ['22', 0], height: ['22', 1], batch_size: 1 } }
-  wf['24'] = {
-    class_type: 'KSampler',
-    inputs: {
-      model: ['4', 0],
-      seed: Math.floor(Math.random() * 2 ** 31),
-      steps: 20,
-      cfg: 4,
-      sampler_name: 'euler',
-      scheduler: 'simple',
-      positive: ['20', 0],
-      negative: ['21', 0],
-      latent_image: ['23', 0],
-      denoise: 1,
-    },
-  }
-  wf['25'] = { class_type: 'VAEDecode', inputs: { samples: ['24', 0], vae: ['3', 0] } }
-  wf['26'] = { class_type: 'SaveImage', inputs: { images: ['25', 0], filename_prefix: 'openvenice_edit' } }
-  return wf
-}
 
 /**
  * Builds the ComfyUI (API format) Qwen-Image 2.1 workflow, following
@@ -787,9 +744,7 @@ export async function runpodEdit(req: RunPodEditRequest): Promise<Blob> {
   const shrunk = await Promise.all(images.map((img) => shrinkForRunpod(img)))
   const uploads = shrunk.map((img, i) => dataUrlParts(img, i))
   const imageNames = uploads.map((u) => u.name)
-  const workflow = model.family === 'qwen21'
-    ? buildQwen21Workflow(prompt, imageNames, model, activeExtraLoras())
-    : buildQwenEditWorkflow(prompt, imageNames, model.unet)
+  const workflow = buildQwen21Workflow(prompt, imageNames, model, activeExtraLoras())
   const blobs = await runJob(apiKey, endpointId, workflow, uploads, 'edit')
   return blobs[0]
 }

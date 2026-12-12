@@ -50,27 +50,32 @@ export interface RunPodEditModel {
   cfg?: number
 }
 
+// First entry is the default preset. Warm 1024x1024 execution measured
+// 2026-12-11/12: BF16 4-step 8.16s, FP8 4-step 7.78s, BF16 8-step 9.37s,
+// FP8 8-step 8.84s. BF16 4-step is the default: faster than the previous
+// FP8 8-step default at full precision; FP8 4-step is fastest but quantized.
 export const RUNPOD_EDIT_MODELS: RunPodEditModel[] = [
   {
-    value: 'qwen-image-2.1-omni-turbo',
-    label: 'Qwen Image 2.1 UC Omni Turbo (fp8, 8 steps)',
+    value: 'qwen-image-2.1-omni-bf16-turbo-4step',
+    label: 'Qwen Image 2.1 UC Omni BF16 Turbo 4-step',
     family: 'qwen21',
-    unet: 'qwen-image-2.1-step90000-FP8-comfy.safetensors',
+    unet: 'qwen-image-2.1-step90000-BF16.safetensors',
     clip: 'qwen3vl_8b_int8_convrot.safetensors',
     vae: 'qwen_image_2.1_vae_bf16.safetensors',
-    lora: 'chatrlabs-omni-turbo-8step-fp32.safetensors',
-    steps: 8,
+    lora: 'chatrlabs-omni-turbo-4step-fp32.safetensors',
+    steps: 4,
     cfg: 1,
   },
   {
-    value: 'qwen-image-2.1-omni',
-    label: 'Qwen Image 2.1 UC Omni (fp8, 35 steps)',
+    value: 'qwen-image-2.1-omni-turbo-4step',
+    label: 'Qwen Image 2.1 UC Omni Turbo 4-step (fp8)',
     family: 'qwen21',
     unet: 'qwen-image-2.1-step90000-FP8-comfy.safetensors',
     clip: 'qwen3vl_8b_int8_convrot.safetensors',
     vae: 'qwen_image_2.1_vae_bf16.safetensors',
-    steps: 35,
-    cfg: 5,
+    lora: 'chatrlabs-omni-turbo-4step-fp32.safetensors',
+    steps: 4,
+    cfg: 1,
   },
   {
     value: 'qwen-image-2.1-omni-bf16-turbo',
@@ -84,14 +89,14 @@ export const RUNPOD_EDIT_MODELS: RunPodEditModel[] = [
     cfg: 1,
   },
   {
-    value: 'qwen-image-2.1-omni-bf16-turbo-4step',
-    label: 'Qwen Image 2.1 UC Omni BF16 Turbo 4-step',
+    value: 'qwen-image-2.1-omni-turbo',
+    label: 'Qwen Image 2.1 UC Omni Turbo (fp8, 8 steps)',
     family: 'qwen21',
-    unet: 'qwen-image-2.1-step90000-BF16.safetensors',
+    unet: 'qwen-image-2.1-step90000-FP8-comfy.safetensors',
     clip: 'qwen3vl_8b_int8_convrot.safetensors',
     vae: 'qwen_image_2.1_vae_bf16.safetensors',
-    lora: 'chatrlabs-omni-turbo-4step-fp32.safetensors',
-    steps: 4,
+    lora: 'chatrlabs-omni-turbo-8step-fp32.safetensors',
+    steps: 8,
     cfg: 1,
   },
   {
@@ -99,6 +104,16 @@ export const RUNPOD_EDIT_MODELS: RunPodEditModel[] = [
     label: 'Qwen Image 2.1 UC Omni BF16 (35 steps)',
     family: 'qwen21',
     unet: 'qwen-image-2.1-step90000-BF16.safetensors',
+    clip: 'qwen3vl_8b_int8_convrot.safetensors',
+    vae: 'qwen_image_2.1_vae_bf16.safetensors',
+    steps: 35,
+    cfg: 5,
+  },
+  {
+    value: 'qwen-image-2.1-omni',
+    label: 'Qwen Image 2.1 UC Omni (fp8, 35 steps)',
+    family: 'qwen21',
+    unet: 'qwen-image-2.1-step90000-FP8-comfy.safetensors',
     clip: 'qwen3vl_8b_int8_convrot.safetensors',
     vae: 'qwen_image_2.1_vae_bf16.safetensors',
     steps: 35,

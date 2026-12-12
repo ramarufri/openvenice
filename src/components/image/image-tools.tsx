@@ -6,6 +6,7 @@ import { useImageEdit, useImageMultiEdit, useImageUpscale, useBackgroundRemove }
 import { useFalImageEdit } from '../../hooks/use-fal'
 import { useRunPodImageEdit } from '../../hooks/use-runpod'
 import { cleanupStaleManagedEndpoint, deleteManagedEndpoint, getExtraLoraSettings, getManagedIdleMinutes, RUNPOD_EDIT_MODELS, RUNPOD_EXTRA_LORAS, setExtraLoraSetting, setManagedDeletionListener, setManagedIdleMinutes } from '../../lib/runpod-client'
+import { RUNPOD_CHAT_MODEL_LABEL, RUNPOD_CHAT_MODEL_VALUE } from '../../lib/runpod-chat'
 import { useModels } from '../../hooks/use-models'
 import type { ImageConstraints } from '../../types/venice'
 import { useBlobUrl } from '../../hooks/use-blob-url'
@@ -113,9 +114,14 @@ export function ImageTools() {
   const [agentLog, setAgentLog] = useState<string[]>([])
   const agentAbortRef = useRef<AbortController | null>(null)
   const agentModel = agentModelChoice || chatSelectedModel || ''
+  const isRunpodBrain = agentModel === RUNPOD_CHAT_MODEL_VALUE
   const agentModelInfo = textModels?.find((m) => m.id === agentModel)
-  const agentVision = agentModelInfo?.model_spec?.capabilities?.supportsVision === true
-  const agentModelOptions = (textModels ?? []).map((m) => ({ value: m.id, label: m.model_spec?.name || m.id }))
+  // The RunPod brain is a vision model (Qwen3-VL-8B), verified on the worker.
+  const agentVision = isRunpodBrain || agentModelInfo?.model_spec?.capabilities?.supportsVision === true
+  const agentModelOptions = [
+    { value: RUNPOD_CHAT_MODEL_VALUE, label: RUNPOD_CHAT_MODEL_LABEL },
+    ...(textModels ?? []).map((m) => ({ value: m.id, label: m.model_spec?.name || m.id })),
+  ]
 
   // Upscale state
   const [scale, setScale] = useState(2)
@@ -201,7 +207,8 @@ export function ImageTools() {
 
   const runAgent = async () => {
     if (!imageData) return
-    if (!apiKey) { toast.error('Agent mode needs your Venice API key', 'The agent brain is a Venice chat model, even when the edit itself runs on fal.ai or RunPod.'); return }
+    if (!isRunpodBrain && !apiKey) { toast.error('Agent mode needs your Venice API key', 'The agent brain is a Venice chat model, even when the edit itself runs on fal.ai or RunPod.'); return }
+    if (isRunpodBrain && !runpodApiKey) { toast.error('Add your RunPod API key first', 'The RunPod chat brain runs on your own endpoint.'); return }
     if (isFal && !falApiKey) { toast.error('Add your fal.ai API key first'); return }
     if (isRunpod && !hasRunpodCredentials) { toast.error(runpodAutoManage ? 'Add your RunPod API key first' : 'Add your RunPod API key and endpoint ID first'); return }
     if (!agentModel) { toast.error('Pick an agent model first'); return }
@@ -214,6 +221,7 @@ export function ImageTools() {
     try {
       const { attempts, bestAttempt, bestScore } = await runAgentEdit({
         agentModel,
+        agentProvider: isRunpodBrain ? 'runpod' : 'venice',
         userPrompt: editPrompt.trim(),
         images: images.map((i) => i.data),
         provider,

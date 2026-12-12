@@ -32,7 +32,24 @@ export const useSettingsStore = create<SettingsState>()(
     }),
     {
       name: 'venice-settings',
-      version: 1,
+      version: 2,
+      migrate: (persisted, version) => {
+        if (!persisted || typeof persisted !== 'object') return persisted as SettingsState
+        const s = persisted as Partial<SettingsState>
+        if (version < 2) {
+          // The RunPod chat brain moved from Qwen3-VL-8B to Qwen3-VL-32B;
+          // rewrite a stored 8B picker value so it keeps pointing at RunPod.
+          const oldValue = 'runpod:qwen3-vl-8b-uncensored'
+          const newValue = 'runpod:qwen3-vl-32b-uncensored'
+          if (s.selectedModels) {
+            for (const tab of Object.keys(s.selectedModels)) {
+              if (s.selectedModels[tab] === oldValue) s.selectedModels[tab] = newValue
+            }
+          }
+          if (s.playgroundAgentModel === oldValue) s.playgroundAgentModel = newValue
+        }
+        return s as SettingsState
+      },
       storage: createJSONStorage(() => createSafeStorage()),
     },
   ),

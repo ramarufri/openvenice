@@ -2,28 +2,30 @@
  * Chat completions on the user's own RunPod Serverless vLLM endpoint.
  *
  * The agent brain (prompt-agent.ts) can run here instead of on a Venice
- * chat model: Qwen3-VL-8B-Instruct-Uncensored, served by the official
- * worker-vllm image, OpenAI-compatible API. Calls go through the
- * same-origin relay (api/runpod.ts, kind=chat) because browsers cannot
- * reach api.runpod.ai directly from this site.
+ * chat model: Qwen3-VL-32B-Instruct-Uncensored (FP8 checkpoint, which
+ * vLLM 0.34.0 loads as BF16 weights, so it needs an A100 80GB worker;
+ * MAX_MODEL_LEN is 16384), served by the official worker-vllm image,
+ * OpenAI-compatible API. Calls go through the same-origin relay
+ * (api/runpod.ts, kind=chat) because browsers cannot reach api.runpod.ai
+ * directly from this site.
  *
  * The endpoint is standing (min workers 0, so $0 while idle) and is NOT
  * auto-managed like the image endpoint: it uses its own vLLM template,
  * and its id is a constant. If it is ever deleted in the RunPod console,
- * recreate it from template `gl8natf1lc` with the model volume attached
+ * recreate it from template `c0mr7c8ajz` with the model volume attached
  * and update RUNPOD_CHAT_ENDPOINT_ID.
  */
 import { parseSSEStream } from './stream'
 import type { ChatCompletionResponse, ChatMessage, ContentPart } from '../types/venice'
 
-/** Serverless endpoint serving Qwen3-VL-8B-Instruct-Uncensored via vLLM. */
-export const RUNPOD_CHAT_ENDPOINT_ID = '8ymr72dtogf9y9'
+/** Serverless endpoint serving Qwen3-VL-32B-Instruct-Uncensored via vLLM. */
+export const RUNPOD_CHAT_ENDPOINT_ID = '7sozfzpmcg6wew'
 /** Served model name (OPENAI_SERVED_MODEL_NAME_OVERRIDE on the endpoint). */
-export const RUNPOD_CHAT_MODEL = 'qwen3-vl-8b-uncensored'
+export const RUNPOD_CHAT_MODEL = 'qwen3-vl-32b-uncensored'
 /** Display name for the agent-model picker. */
-export const RUNPOD_CHAT_MODEL_LABEL = 'RunPod Qwen3-VL-8B Uncensored (self-hosted)'
+export const RUNPOD_CHAT_MODEL_LABEL = 'RunPod Qwen3-VL-32B Uncensored (self-hosted)'
 /** Picker value for the RunPod chat brain. */
-export const RUNPOD_CHAT_MODEL_VALUE = 'runpod:qwen3-vl-8b-uncensored'
+export const RUNPOD_CHAT_MODEL_VALUE = 'runpod:qwen3-vl-32b-uncensored'
 
 const RELAY = '/api/runpod'
 

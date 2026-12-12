@@ -13,6 +13,7 @@
  * recreate it from template `gl8natf1lc` with the model volume attached
  * and update RUNPOD_CHAT_ENDPOINT_ID.
  */
+import { parseSSEStream } from './stream'
 import type { ChatCompletionResponse, ChatMessage, ContentPart } from '../types/venice'
 
 /** Serverless endpoint serving Qwen3-VL-8B-Instruct-Uncensored via vLLM. */
@@ -93,20 +94,66 @@ export async function runpodChatText(req: RunPodChatRequest): Promise<string> {
       signal,
     },
   )
-  if (!res.ok) {
-    let detail = ''
-    try {
-      const body = (await res.json()) as { error?: string | { message?: string } }
-      detail = typeof body.error === 'string' ? body.error : body.error?.message ?? ''
-    } catch { /* keep the status-based message */ }
-    throw new Error(
-      detail
-        ? `RunPod chat failed (HTTP ${res.status}): ${detail}`
-        : `RunPod chat failed (HTTP ${res.status})`,
-    )
-  }
+  if (!res.ok) throw await chatError(res)
   const data = (await res.json()) as ChatCompletionResponse
   const text = data.choices?.[0]?.message?.content?.trim()
   if (!text) throw new Error('The RunPod chat model returned no text.')
   return text
+}
+
+async function chatError(res: Response): Promise<Error> {
+  let detail = ''
+  try {
+    const body = (await res.json()) as { error?: string | { message?: string } }
+    detail = typeof body.error === 'string' ? body.error : body.error?.message ?? ''
+  } catch { /* keep the status-based message */ }
+  return new Error(
+    detail
+      ? `RunPod chat failed (HTTP ${res.status}): ${detail}`
+      : `RunPod chat failed (HTTP ${res.status})`,
+  )
+}
+
+export interface RunPodChatStreamRequest {
+  apiKey: string
+  endpointId?: string
+  messages: ChatMessage[]
+  maxTokens: number
+  temperature?: number
+  topP?: number
+  signal?: AbortSignal
+  onDelta: (text: string) => void
+}
+
+/**
+ * Streaming chat completion on the RunPod vLLM endpoint, in the same
+ * shape as the Venice chat stream: each SSE delta's content is handed
+ * to onDelta as it arrives. Used by the Chat tab.
+ */
+export async function runpodChatStream(req: RunPodChatStreamRequest): Promise<void> {
+  const { apiKey, messages, maxTokens, signal, onDelta } = req
+  const endpointId = req.endpointId ?? RUNPOD_CHAT_ENDPOINT_ID
+  const shrunk = await shrinkMessages(messages)
+  const res = await fetch(
+    `${RELAY}?kind=chat&path=${encodeURIComponent(`/${endpointId}/openai/v1/chat/completions`)}`,
+    {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: RUNPOD_CHAT_MODEL,
+        messages: shrunk,
+        stream: true,
+        temperature: req.temperature ?? 0.3,
+        top_p: req.topP,
+        max_tokens: maxTokens,
+      }),
+      signal,
+    },
+  )
+  if (!res.ok) throw await chatError(res)
+  if (!res.body) throw new Error('The RunPod chat stream returned no body.')
+  for await (const chunk of parseSSEStream(res.body, { signal })) {
+    const delta = chunk.choices[0]?.delta
+    if (delta?.content) onDelta(delta.content)
+  }
 }

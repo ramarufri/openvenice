@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react'
 import { useChatStore } from '../../stores/chat-store'
+import { RUNPOD_CHAT_MODEL_VALUE } from '../../lib/runpod-chat'
 import { useSettingsStore } from '../../stores/settings-store'
 import { useModels } from '../../hooks/use-models'
 import { useChat } from '../../hooks/use-chat'
@@ -23,9 +24,13 @@ export function ChatView() {
     return id ? s.conversations.find((c) => c.id === id) : undefined
   })
   const apiKey = useAuthStore((s) => s.apiKey)
+  const runpodApiKey = useAuthStore((s) => s.runpodApiKey)
   const selectedModel = useSettingsStore((s) => s.selectedModels.chat)
   const { data: models } = useModels('text')
   const model = selectedModel || models?.[0]?.id || 'llama-3.3-70b'
+  const isRunpodChat = model === RUNPOD_CHAT_MODEL_VALUE
+  // The RunPod brain needs only the RunPod key; Venice models need the Venice key.
+  const canChat = isRunpodChat ? Boolean(runpodApiKey) : Boolean(apiKey)
   const { send, stop, regenerate, isStreaming } = useChat()
   const messagesEndRef = useRef<HTMLDivElement>(null)
 
@@ -46,12 +51,14 @@ export function ChatView() {
               <VeniceLogo size={32} className="opacity-80" />
               <div className="text-[20px] font-semibold text-white/85">How can I help today?</div>
               <p className="text-[14px] text-white/45 max-w-sm">
-                {apiKey
+                {canChat
                   ? 'Pick a model in the header above, then start a conversation. Streaming, web search, and citations are all built in.'
-                  : 'Connect a Venice API key from the header above to get started.'}
+                  : isRunpodChat
+                    ? 'Add your RunPod API key (Image tab → RunPod, or the Edit tab) to get started.'
+                    : 'Connect a Venice API key from the header above to get started.'}
               </p>
             </div>
-            {apiKey && (
+            {canChat && (
               <div className="w-full max-w-md flex flex-col gap-2">
                 <div className="text-[12px] uppercase tracking-[0.08em] text-white/35 font-medium text-left">Try one of these</div>
                 <div className="flex flex-col gap-1.5">
@@ -91,7 +98,7 @@ export function ChatView() {
           </>
         )}
       </div>
-      <ChatInput onSend={(msg, images) => send(msg, model, images)} onStop={stop} isStreaming={isStreaming} disabled={!apiKey} />
+      <ChatInput onSend={(msg, images) => send(msg, model, images)} onStop={stop} isStreaming={isStreaming} disabled={!canChat} />
     </div>
   )
 }

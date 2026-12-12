@@ -1,6 +1,8 @@
 import { useCallback, useRef } from 'react'
 import { venice } from '../lib/venice-client'
 import { parseSSEStream } from '../lib/stream'
+import { RUNPOD_CHAT_MODEL_VALUE, runpodChatStream } from '../lib/runpod-chat'
+import { useAuthStore } from '../stores/auth-store'
 import { useChatStore } from '../stores/chat-store'
 import type { ChatCompletionRequest, ChatMessage, ContentPart } from '../types/venice'
 
@@ -32,6 +34,23 @@ export function useChat() {
       })
       if (systemPrompt.trim()) {
         messages.unshift({ role: 'system', content: systemPrompt.trim() })
+      }
+
+      // The RunPod brain streams from the self-hosted vLLM endpoint
+      // instead of Venice; Venice-only parameters do not apply to it.
+      if (model === RUNPOD_CHAT_MODEL_VALUE) {
+        const { runpodApiKey } = useAuthStore.getState()
+        if (!runpodApiKey) throw new Error('Add your RunPod API key first (Image tab → RunPod, or the Edit tab)')
+        await runpodChatStream({
+          apiKey: runpodApiKey,
+          messages,
+          maxTokens,
+          temperature,
+          topP,
+          signal: abortController.signal,
+          onDelta: (text) => appendToLastAssistant(convId, text),
+        })
+        return
       }
 
       const body: ChatCompletionRequest = {

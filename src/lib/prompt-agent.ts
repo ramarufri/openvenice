@@ -7,7 +7,7 @@
  *   1. Refine — it rewrites the request into a precise edit prompt
  *      (what changes, what must stay untouched), looking at the source
  *      images when it is vision-capable.
- *   2. Edit — the chosen edit provider (Venice or fal.ai) runs.
+ *   2. Edit — the chosen edit provider (Venice, fal.ai, or RunPod) runs.
  *   3. Review — the chat model compares the result against the
  *      original request and the source image, and scores it.
  *   4. Correct — if the review fails, the model writes a corrected,
@@ -33,6 +33,7 @@
 import { venice, veniceBlob } from './venice-client'
 import { falEdit } from './fal-client'
 import { ensureManagedEndpoint, runpodEdit } from './runpod-client'
+import { runpodChatText } from './runpod-chat'
 import type { ChatCompletionResponse, ChatMessage, ContentPart } from '../types/venice'
 
 export type AgentEvent =
@@ -49,6 +50,10 @@ export type AgentEvent =
 export interface AgentEditParams {
   /** Chat model id used as the agent brain (must be vision-capable). */
   agentModel: string
+  /** Where the agent brain runs: a Venice chat model, or the RunPod vLLM endpoint. */
+  agentProvider?: 'venice' | 'runpod'
+  /** RunPod chat endpoint id (defaults to RUNPOD_CHAT_ENDPOINT_ID). */
+  runpodChatEndpointId?: string
   userPrompt: string
   /** Source images as data URLs; the first is the base image. */
   images: string[]
@@ -99,11 +104,25 @@ function isFatalError(err: unknown): boolean {
   return /HTTP (401|403|404)/.test(msg) || /API key not set/i.test(msg) || /authentication is required/i.test(msg)
 }
 
-async function chatText(model: string, messages: ChatMessage[], signal: AbortSignal | undefined, maxTokens: number): Promise<string> {
+async function chatText(params: AgentEditParams, messages: ChatMessage[], maxTokens: number): Promise<string> {
+  const { agentModel, signal } = params
+  // The RunPod brain needs only the RunPod key; the Venice brain needs
+  // the Venice key (enforced by the caller via the venice client).
+  if (params.agentProvider === 'runpod') {
+    if (!params.runpodApiKey) throw new Error('Add your RunPod API key first')
+    return runpodChatText({
+      apiKey: params.runpodApiKey,
+      endpointId: params.runpodChatEndpointId,
+      messages,
+      maxTokens,
+      temperature: 0.3,
+      signal,
+    })
+  }
   const res = await venice<ChatCompletionResponse>('/chat/completions', {
     method: 'POST',
     body: JSON.stringify({
-      model,
+      model: agentModel,
       messages,
       stream: false,
       temperature: 0.3,
@@ -132,7 +151,7 @@ function clampPrompt(prompt: string, limit?: number): string {
 }
 
 async function refinePrompt(params: AgentEditParams): Promise<string> {
-  const { agentModel, userPrompt, images, promptLimit, signal } = params
+  const { userPrompt, images, promptLimit } = params
   const parts: ContentPart[] = [
     {
       type: 'text',
@@ -147,7 +166,7 @@ async function refinePrompt(params: AgentEditParams): Promise<string> {
     ...images.map((url) => ({ type: 'image_url' as const, image_url: { url } })),
   ]
   const text = await chatText(
-    agentModel,
+    params,
     [
       {
         role: 'system',
@@ -164,7 +183,6 @@ async function refinePrompt(params: AgentEditParams): Promise<string> {
       },
       { role: 'user', content: parts },
     ],
-    signal,
     1000,
   )
   return clampPrompt(cleanPrompt(text), promptLimit)
@@ -182,7 +200,7 @@ async function evaluateEdit(
   usedPrompt: string,
   resultDataUrl: string,
 ): Promise<Verdict> {
-  const { agentModel, userPrompt, images, promptLimit, signal } = params
+  const { userPrompt, images, promptLimit } = params
   const parts: ContentPart[] = [
     {
       type: 'text',
@@ -209,7 +227,7 @@ async function evaluateEdit(
     },
   ]
   const text = await chatText(
-    agentModel,
+    params,
     [
       {
         role: 'system',
@@ -217,7 +235,6 @@ async function evaluateEdit(
       },
       { role: 'user', content: parts },
     ],
-    signal,
     1600,
   )
   const start = text.indexOf('{')
@@ -246,9 +263,9 @@ async function evaluateEdit(
  * failed — the next attempt is a different, better-specified request.
  */
 async function revisePromptAfterError(params: AgentEditParams, failedPrompt: string, errMsg: string): Promise<string> {
-  const { agentModel, userPrompt, promptLimit, signal } = params
+  const { userPrompt, promptLimit } = params
   const text = await chatText(
-    agentModel,
+    params,
     [
       {
         role: 'system',
@@ -273,7 +290,6 @@ async function revisePromptAfterError(params: AgentEditParams, failedPrompt: str
         ].join('\n'),
       },
     ],
-    signal,
     1000,
   )
   return clampPrompt(cleanPrompt(text), promptLimit)

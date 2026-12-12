@@ -11,6 +11,8 @@
  *     → https://api.runpod.ai/v2/<endpointId>/run
  *   /api/runpod?kind=mgmt&path=/<endpointId>
  *     → https://api.runpod.io/v2/serverless/<endpointId>
+ *   /api/runpod?kind=chat&path=/<endpointId>/openai/v1/chat/completions
+ *     → https://api.runpod.ai/v2/<endpointId>/openai/v1/chat/completions
  *
  * The caller's own RunPod API key travels in the Authorization header,
  * exactly as it did when the browser called RunPod directly; nothing is
@@ -24,6 +26,7 @@ const MGMT_BASE = 'https://api.runpod.io/v2/serverless'
 
 const ID = '[A-Za-z0-9_-]+'
 const JOB_PATH = new RegExp(`^/${ID}/(run|runsync|health|status/${ID}|cancel/${ID})$`)
+const CHAT_PATH = new RegExp(`^/${ID}/openai/v1/chat/completions$`)
 const MGMT_PATH = new RegExp(`^(/${ID})?$`)
 
 function json(status: number, body: unknown): Response {
@@ -40,6 +43,7 @@ async function relay(request: Request): Promise<Response> {
 
   let target: string
   if (kind === 'job' && JOB_PATH.test(path)) target = JOB_BASE + path
+  else if (kind === 'chat' && CHAT_PATH.test(path)) target = JOB_BASE + path
   else if (kind === 'mgmt' && MGMT_PATH.test(path)) target = MGMT_BASE + path
   else return json(400, { error: 'Unsupported RunPod path' })
 

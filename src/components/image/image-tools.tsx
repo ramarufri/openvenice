@@ -290,7 +290,9 @@ export function ImageTools() {
   const editKeyMissing = tool !== 'edit'
     ? !apiKey
     : agentEnabled
-      ? !apiKey || (isFal && !falApiKey) || (isRunpod && !hasRunpodCredentials)
+      // The RunPod brain needs no Venice key (it runs on the user's own
+      // endpoint), so only require the key the brain actually uses.
+      ? (!isRunpodBrain && !apiKey) || (isRunpodBrain && !runpodApiKey) || (isFal && !falApiKey) || (isRunpod && !hasRunpodCredentials)
       : isRunpod
         ? !hasRunpodCredentials
         : isFal
@@ -623,7 +625,7 @@ export function ImageTools() {
                   {agentModel && !agentVision && (
                     <p className="text-[12px] text-amber-300/80 leading-relaxed">This model cannot see images, so it cannot review results. Pick a vision-capable chat model.</p>
                   )}
-                  {!apiKey && (
+                  {!isRunpodBrain && !apiKey && (
                     <p className="text-[12px] text-white/30 leading-relaxed">Agent mode uses your Venice API key for the chat model, even when the edit runs on fal.ai.</p>
                   )}
                   <div>

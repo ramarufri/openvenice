@@ -197,7 +197,7 @@ export function ImageTools() {
       case 'verdict': return e.pass || e.score >= 85
         ? `Attempt ${e.attempt}: score ${Math.round(e.score)}/100 — passed`
         : `Attempt ${e.attempt}: score ${Math.round(e.score)}/100 — ${e.issues.length > 0 ? e.issues.join('; ') : 'needs another pass'}`
-      case 'reviewFailed': return `Attempt ${e.attempt}: the review failed — keeping the best result so far`
+      case 'reviewFailed': return `Attempt ${e.attempt}: the review failed — continuing with the next attempt`
       case 'refineFailed': return 'Prompt refinement failed — using your original prompt as-is'
       case 'editFailed': return `Attempt ${e.attempt}: edit failed (${e.message}) — revising the prompt and continuing`
       case 'best': return e.score >= 0 ? `Best result: attempt ${e.attempt} (score ${Math.round(e.score)}/100)` : 'Best result: the only attempt (unscored)'

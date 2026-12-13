@@ -1,22 +1,27 @@
 /**
- * Agentic prompt refinement for image editing.
+ * Agentic prompt refinement for image editing and generation.
  *
- * Instead of sending the user's prompt to the edit model verbatim, a
- * chat model acts as the agent brain:
+ * Instead of sending the user's prompt to the edit/generate model
+ * verbatim, a chat model acts as the agent brain:
  *
- *   1. Refine — it rewrites the request into a precise edit prompt
+ *   1. Refine — it rewrites the request into a precise prompt
  *      (what changes, what must stay untouched), looking at the source
- *      images when it is vision-capable.
- *   2. Edit — the chosen edit provider (Venice, fal.ai, or RunPod) runs.
+ *      images when it is vision-capable (edit mode; generation has no
+ *      source images).
+ *   2. Execute — the chosen provider runs the edit, or RunPod runs a
+ *      text-to-image generation (one image per attempt).
  *   3. Review — the chat model compares the result against the
- *      original request and the source image, and scores it.
+ *      original request (and the source image, in edit mode), and
+ *      scores it.
  *   4. Correct — if the review fails, the model writes a corrected,
  *      standalone prompt and the edit runs again FROM THE ORIGINAL
  *      images (never chained off the previous result, which would
- *      compound artefacts and drift).
+ *      compound artefacts and drift); generation simply generates
+ *      again from the corrected prompt.
  *
  * The loop stops when the review passes or the attempt budget is used
- * up. Every attempt costs one edit call, so the budget is small.
+ * up. Every attempt costs one edit/generation call, so the budget is
+ * small.
  *
  * Every attempt is reviewed (including the last one), and the result
  * that is returned is the HIGHEST-SCORED attempt — not necessarily the
@@ -28,11 +33,14 @@
  * succeed where a verbatim prompt failed — each request is stateless,
  * and the rewritten wording is a different request). Only fatal
  * errors (auth, unknown model) stop the loop early, and only when no
- * attempt has succeeded yet.
+ * attempt has succeeded yet. A failed review is retried once, and if
+ * it still fails the loop continues to the next attempt with the same
+ * prompt instead of stopping — a single unreadable review must not
+ * end the run.
  */
 import { venice, veniceBlob } from './venice-client'
 import { falEdit } from './fal-client'
-import { ensureManagedEndpoint, runpodEdit } from './runpod-client'
+import { ensureManagedEndpoint, runpodEdit, runpodGenerate } from './runpod-client'
 import { runpodChatText } from './runpod-chat'
 import type { ChatCompletionResponse, ChatMessage, ContentPart } from '../types/venice'
 
@@ -54,8 +62,10 @@ export interface AgentEditParams {
   agentProvider?: 'venice' | 'runpod'
   /** RunPod chat endpoint id (defaults to RUNPOD_CHAT_ENDPOINT_ID). */
   runpodChatEndpointId?: string
+  /** 'edit' runs the edit loop; 'generate' runs text-to-image instead. */
+  mode?: 'edit' | 'generate'
   userPrompt: string
-  /** Source images as data URLs; the first is the base image. */
+  /** Source images as data URLs; the first is the base image (edit mode only). */
   images: string[]
   provider: 'venice' | 'fal' | 'runpod'
   veniceEditModel?: string
@@ -67,6 +77,11 @@ export interface AgentEditParams {
   runpodAutoManage?: boolean
   /** RunPod model preset value from RUNPOD_EDIT_MODELS. */
   runpodModel?: string
+  /** Generation only: negative prompt, output size, and steps. */
+  negativePrompt?: string
+  generateWidth?: number
+  generateHeight?: number
+  generateSteps?: number
   /** Total edit attempts allowed, including the first. */
   maxAttempts: number
   /** Review score (0-100) at or above which the loop stops. */
@@ -152,34 +167,52 @@ function clampPrompt(prompt: string, limit?: number): string {
 
 async function refinePrompt(params: AgentEditParams): Promise<string> {
   const { userPrompt, images, promptLimit } = params
-  const parts: ContentPart[] = [
-    {
-      type: 'text',
-      text: [
-        `Edit request from the user: "${userPrompt}"`,
-        images.length > 1
-          ? `The user supplied ${images.length} images: the first is the base image to edit, the rest are references.`
-          : 'The user supplied one image to edit.',
-        'Write the final edit prompt now.',
-      ].join('\n'),
-    },
-    ...images.map((url) => ({ type: 'image_url' as const, image_url: { url } })),
-  ]
+  const isGenerate = params.mode === 'generate'
+  const parts: ContentPart[] = isGenerate
+    ? [
+        {
+          type: 'text',
+          text: [`Generation request from the user: "${userPrompt}"`, 'Write the final generation prompt now.'].join('\n'),
+        },
+      ]
+    : [
+        {
+          type: 'text',
+          text: [
+            `Edit request from the user: "${userPrompt}"`,
+            images.length > 1
+              ? `The user supplied ${images.length} images: the first is the base image to edit, the rest are references.`
+              : 'The user supplied one image to edit.',
+            'Write the final edit prompt now.',
+          ].join('\n'),
+        },
+        ...images.map((url) => ({ type: 'image_url' as const, image_url: { url } })),
+      ]
   const text = await chatText(
     params,
     [
       {
         role: 'system',
-        content: [
-          'You are an expert prompt engineer for AI image editing.',
-          'Rewrite the user\'s edit request into one precise, self-contained prompt for an image-edit model.',
-          'Rules:',
-          '- Preserve the user\'s intent exactly. Do not add new subjects, styles, or changes they did not ask for.',
-          '- State explicitly what must change AND what must stay the same (subject identity, composition, lighting, style) whenever the request implies it.',
-          '- Be concrete and visual; avoid vague words like "better" or "nicer" without specifics.',
-          promptLimit ? `- Keep the prompt under ${promptLimit} characters.` : '- Keep the prompt concise.',
-          '- Output ONLY the final prompt. No explanation, no quotes, no preamble.',
-        ].join('\n'),
+        content: isGenerate
+          ? [
+              'You are an expert prompt engineer for AI image generation.',
+              'Rewrite the user\'s generation request into one precise, self-contained prompt for a text-to-image model.',
+              'Rules:',
+              '- Preserve the user\'s intent exactly. Do not add new subjects, styles, or changes they did not ask for.',
+              '- Be concrete and visual; avoid vague words like "better" or "nicer" without specifics.',
+              promptLimit ? `- Keep the prompt under ${promptLimit} characters.` : '- Keep the prompt concise.',
+              '- Output ONLY the final prompt. No explanation, no quotes, no preamble.',
+            ].join('\n')
+          : [
+              'You are an expert prompt engineer for AI image editing.',
+              'Rewrite the user\'s edit request into one precise, self-contained prompt for an image-edit model.',
+              'Rules:',
+              '- Preserve the user\'s intent exactly. Do not add new subjects, styles, or changes they did not ask for.',
+              '- State explicitly what must change AND what must stay the same (subject identity, composition, lighting, style) whenever the request implies it.',
+              '- Be concrete and visual; avoid vague words like "better" or "nicer" without specifics.',
+              promptLimit ? `- Keep the prompt under ${promptLimit} characters.` : '- Keep the prompt concise.',
+              '- Output ONLY the final prompt. No explanation, no quotes, no preamble.',
+            ].join('\n'),
       },
       { role: 'user', content: parts },
     ],
@@ -201,37 +234,65 @@ async function evaluateEdit(
   resultDataUrl: string,
 ): Promise<Verdict> {
   const { userPrompt, images, promptLimit } = params
-  const parts: ContentPart[] = [
-    {
-      type: 'text',
-      text: [
-        `Original user request: "${userPrompt}"`,
-        `Edit prompt that was used: "${usedPrompt}"`,
-        'The first image below is the ORIGINAL. The second is the EDITED RESULT.',
-      ].join('\n'),
-    },
-    { type: 'image_url', image_url: { url: images[0] } },
-    { type: 'image_url', image_url: { url: resultDataUrl } },
-    {
-      type: 'text',
-      text: [
-        'Review the edited result against the original request.',
-        'Respond with JSON only, in exactly this shape:',
-        '{"score": 0-100, "pass": true/false, "issues": ["short concrete problem", ...], "next_prompt": "..."}',
-        '- score: how fully and cleanly the result satisfies the request (100 = perfect).',
-        '- pass: true only if the result fully satisfies the request with no significant unwanted changes or artefacts.',
-        '- issues: the specific problems you found (empty when pass is true).',
-        '- next_prompt: when pass is false, a complete standalone edit prompt for editing the ORIGINAL image again — the original request plus corrections for every issue. It must make sense on its own, without referring to the failed attempt.',
-        promptLimit ? `- next_prompt must stay under ${promptLimit} characters.` : '',
-      ].join('\n'),
-    },
-  ]
+  const isGenerate = params.mode === 'generate'
+  const parts: ContentPart[] = isGenerate
+    ? [
+        {
+          type: 'text',
+          text: [
+            `Original user request: "${userPrompt}"`,
+            `Generation prompt that was used: "${usedPrompt}"`,
+            'The image below is the GENERATED RESULT.',
+          ].join('\n'),
+        },
+        { type: 'image_url', image_url: { url: resultDataUrl } },
+        {
+          type: 'text',
+          text: [
+            'Review the generated result against the original request.',
+            'Respond with JSON only, in exactly this shape:',
+            '{"score": 0-100, "pass": true/false, "issues": ["short concrete problem", ...], "next_prompt": "..."}',
+            '- score: how fully and cleanly the result satisfies the request (100 = perfect).',
+            '- pass: true only if the result fully satisfies the request with no significant unwanted elements or artefacts.',
+            '- issues: the specific problems you found (empty when pass is true).',
+            '- next_prompt: when pass is false, a complete standalone generation prompt for generating the image again — the original request plus corrections for every issue. It must make sense on its own, without referring to the failed attempt.',
+            promptLimit ? `- next_prompt must stay under ${promptLimit} characters.` : '',
+          ].join('\n'),
+        },
+      ]
+    : [
+        {
+          type: 'text',
+          text: [
+            `Original user request: "${userPrompt}"`,
+            `Edit prompt that was used: "${usedPrompt}"`,
+            'The first image below is the ORIGINAL. The second is the EDITED RESULT.',
+          ].join('\n'),
+        },
+        { type: 'image_url', image_url: { url: images[0] } },
+        { type: 'image_url', image_url: { url: resultDataUrl } },
+        {
+          type: 'text',
+          text: [
+            'Review the edited result against the original request.',
+            'Respond with JSON only, in exactly this shape:',
+            '{"score": 0-100, "pass": true/false, "issues": ["short concrete problem", ...], "next_prompt": "..."}',
+            '- score: how fully and cleanly the result satisfies the request (100 = perfect).',
+            '- pass: true only if the result fully satisfies the request with no significant unwanted changes or artefacts.',
+            '- issues: the specific problems you found (empty when pass is true).',
+            '- next_prompt: when pass is false, a complete standalone edit prompt for editing the ORIGINAL image again — the original request plus corrections for every issue. It must make sense on its own, without referring to the failed attempt.',
+            promptLimit ? `- next_prompt must stay under ${promptLimit} characters.` : '',
+          ].join('\n'),
+        },
+      ]
   const text = await chatText(
     params,
     [
       {
         role: 'system',
-        content: 'You are a strict quality reviewer for AI image edits. You judge only what is visible in the images. Output JSON only.',
+        content: isGenerate
+          ? 'You are a strict quality reviewer for AI image generation. You judge only what is visible in the image. Output JSON only.'
+          : 'You are a strict quality reviewer for AI image edits. You judge only what is visible in the images. Output JSON only.',
       },
       { role: 'user', content: parts },
     ],
@@ -264,14 +325,17 @@ async function evaluateEdit(
  */
 async function revisePromptAfterError(params: AgentEditParams, failedPrompt: string, errMsg: string): Promise<string> {
   const { userPrompt, promptLimit } = params
+  const isGenerate = params.mode === 'generate'
   const text = await chatText(
     params,
     [
       {
         role: 'system',
         content: [
-          'You are an expert prompt engineer for AI image editing.',
-          'An image-edit request just failed with an API error. Write a NEW standalone edit prompt for the same user request.',
+          isGenerate ? 'You are an expert prompt engineer for AI image generation.' : 'You are an expert prompt engineer for AI image editing.',
+          isGenerate
+            ? 'An image-generation request just failed with an API error. Write a NEW standalone generation prompt for the same user request.'
+            : 'An image-edit request just failed with an API error. Write a NEW standalone edit prompt for the same user request.',
           'Rules:',
           '- Preserve the user\'s intent exactly; do not drop any part of the requested change.',
           '- Reword and clarify: be explicit about the subject, the change, and the legitimate context, and spell out what must stay the same. Avoid ambiguous phrasing that could be misread.',
@@ -285,8 +349,8 @@ async function revisePromptAfterError(params: AgentEditParams, failedPrompt: str
         content: [
           `Original user request: "${userPrompt}"`,
           `Prompt that failed: "${failedPrompt}"`,
-          `Error from the edit API: ${errMsg.slice(0, 600)}`,
-          'Write the revised edit prompt now.',
+          `Error from the ${isGenerate ? 'generation' : 'edit'} API: ${errMsg.slice(0, 600)}`,
+          isGenerate ? 'Write the revised generation prompt now.' : 'Write the revised edit prompt now.',
         ].join('\n'),
       },
     ],
@@ -297,6 +361,28 @@ async function revisePromptAfterError(params: AgentEditParams, failedPrompt: str
 
 async function executeEdit(params: AgentEditParams, prompt: string): Promise<Blob> {
   const { provider, images, veniceEditModel, falModel, falApiKey, runpodApiKey, runpodModel, signal } = params
+  if (params.mode === 'generate') {
+    // Agent generation is RunPod-only: one image per attempt.
+    if (!runpodApiKey) throw new Error('Add your RunPod API key first')
+    let endpointId = params.runpodEndpointId
+    if (params.runpodAutoManage) {
+      endpointId = await ensureManagedEndpoint(runpodApiKey)
+    }
+    if (!endpointId) throw new Error('Add your RunPod API key and endpoint ID first')
+    const blobs = await runpodGenerate({
+      apiKey: runpodApiKey,
+      endpointId,
+      prompt,
+      negativePrompt: params.negativePrompt,
+      model: runpodModel,
+      width: params.generateWidth ?? 1024,
+      height: params.generateHeight ?? 1024,
+      variants: 1,
+      steps: params.generateSteps ?? 35,
+    })
+    if (!blobs[0]) throw new Error('RunPod returned no image')
+    return blobs[0]
+  }
   if (provider === 'runpod') {
     if (!runpodApiKey) throw new Error('Add your RunPod API key first')
     let endpointId = params.runpodEndpointId
@@ -333,10 +419,10 @@ function blobToDataUrl(blob: Blob): Promise<string> {
 }
 
 /**
- * Runs the refine → edit → review → correct loop and resolves with the
- * best (last) result. Intermediate results are reported via onResult.
+ * Runs the refine → execute → review → correct loop and resolves with
+ * the best result. Intermediate results are reported via onResult.
  */
-export async function runAgentEdit(
+async function runAgentLoop(
   params: AgentEditParams,
 ): Promise<{ blob: Blob; attempts: number; bestAttempt: number; bestScore: number }> {
   const { maxAttempts, signal, onEvent, onResult } = params
@@ -394,12 +480,20 @@ export async function runAgentEdit(
 
     throwIfAborted(signal)
     onEvent?.({ type: 'evaluating', attempt })
+    // A failed review is retried once: a one-off unreadable reply or a
+    // transient chat hiccup must not end the run. If it still fails,
+    // keep the attempt unscored and continue with the same prompt —
+    // the attempt budget, not one bad review, ends the loop.
     let verdict: Verdict | null = null
-    try {
-      const resultDataUrl = await blobToDataUrl(blob)
-      verdict = await evaluateEdit(params, prompt, resultDataUrl)
-    } catch {
-      onEvent?.({ type: 'reviewFailed', attempt })
+    for (let reviewTry = 0; reviewTry < 2 && !verdict; reviewTry++) {
+      try {
+        const resultDataUrl = await blobToDataUrl(blob)
+        verdict = await evaluateEdit(params, prompt, resultDataUrl)
+      } catch (err) {
+        if (isAbortError(err, signal)) throw err
+        if (reviewTry === 0) continue
+        onEvent?.({ type: 'reviewFailed', attempt })
+      }
     }
     if (verdict) {
       onEvent?.({ type: 'verdict', attempt, score: verdict.score, pass: verdict.pass, issues: verdict.issues })
@@ -409,7 +503,7 @@ export async function runAgentEdit(
       prompt = verdict.nextPrompt
     } else {
       candidates.push({ attempt, blob, score: -1 })
-      break
+      if (attempt >= maxAttempts) break
     }
   }
   if (candidates.length === 0) throw lastError ?? new Error('The agent produced no image')
@@ -419,4 +513,22 @@ export async function runAgentEdit(
   // attempt scored worse and is what the preview currently shows.
   onResult?.(best.blob)
   return { blob: best.blob, attempts: attemptsUsed, bestAttempt: best.attempt, bestScore: best.score }
+}
+
+/** Agent mode for image editing: refine → edit → review → correct. */
+export async function runAgentEdit(
+  params: AgentEditParams,
+): Promise<{ blob: Blob; attempts: number; bestAttempt: number; bestScore: number }> {
+  return runAgentLoop({ ...params, mode: 'edit' })
+}
+
+/**
+ * Agent mode for text-to-image generation (RunPod only): refine the
+ * prompt without source images, generate one image per attempt, have
+ * the brain review it, and regenerate from a corrected prompt.
+ */
+export async function runAgentGenerate(
+  params: AgentEditParams,
+): Promise<{ blob: Blob; attempts: number; bestAttempt: number; bestScore: number }> {
+  return runAgentLoop({ ...params, mode: 'generate' })
 }

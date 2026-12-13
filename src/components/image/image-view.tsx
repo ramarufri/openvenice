@@ -6,9 +6,12 @@ import { useImageGenerate } from '../../hooks/use-image'
 import { useRunPodImageGenerate } from '../../hooks/use-runpod'
 import { cleanupStaleManagedEndpoint, deleteManagedEndpoint, getManagedIdleMinutes, RUNPOD_EDIT_MODELS, setManagedDeletionListener, setManagedIdleMinutes } from '../../lib/runpod-client'
 import { useAuthStore } from '../../stores/auth-store'
+import { runAgentGenerate, type AgentEvent } from '../../lib/prompt-agent'
+import { RUNPOD_CHAT_MODEL_LABEL, RUNPOD_CHAT_MODEL_VALUE } from '../../lib/runpod-chat'
 import { cn } from '../../lib/utils'
 import { Select } from '../ui/select'
-import { Label, TextArea, PrimaryButton, PillGroup, ErrorText, ExamplePrompts } from '../ui/shared'
+import { Label, TextArea, PrimaryButton, GhostButton, PillGroup, ErrorText, ExamplePrompts } from '../ui/shared'
+import { toast } from '../../stores/toast-store'
 import { GenerationView } from '../ui/generation-view'
 import type { ImageConstraints } from '../../types/venice'
 
@@ -176,8 +179,106 @@ export function ImageView() {
   const runpodMutation = useRunPodImageGenerate()
   const styleOptions = [{ value: '', label: 'None' }, ...(styles?.map((s) => ({ value: s, label: s })) ?? [])]
 
+  // Agent mode (RunPod generation only): a chat model refines the
+  // prompt, generates, reviews the result, and regenerates with a
+  // corrected prompt. One image per attempt.
+  const chatSelectedModel = useSettingsStore((s) => s.selectedModels['chat'])
+  const { data: textModels } = useModels('text')
+  const [agentEnabled, setAgentEnabled] = useState(false)
+  const [agentModelChoice, setAgentModelChoice] = useState('')
+  const [agentAttemptsInput, setAgentAttemptsInput] = useState('')
+  const agentMaxAttempts = (() => {
+    const n = parseInt(agentAttemptsInput, 10)
+    return Number.isFinite(n) ? Math.min(10, Math.max(1, n)) : 3
+  })()
+  const [agentRunning, setAgentRunning] = useState(false)
+  const [agentLog, setAgentLog] = useState<string[]>([])
+  const agentAbortRef = useRef<AbortController | null>(null)
+  const agentModel = agentModelChoice || chatSelectedModel || ''
+  const isRunpodBrain = agentModel === RUNPOD_CHAT_MODEL_VALUE
+  const agentModelInfo = textModels?.find((m) => m.id === agentModel)
+  const agentVision = isRunpodBrain || agentModelInfo?.model_spec?.capabilities?.supportsVision === true
+  const agentModelOptions = [
+    { value: RUNPOD_CHAT_MODEL_VALUE, label: RUNPOD_CHAT_MODEL_LABEL },
+    ...(textModels ?? []).map((m) => ({ value: m.id, label: m.model_spec?.name || m.id })),
+  ]
+
+  const formatAgentEvent = (e: AgentEvent): string | null => {
+    switch (e.type) {
+      case 'refining': return 'Refining your prompt with the agent model…'
+      case 'prompt': return `Attempt ${e.attempt} prompt: ${e.prompt}`
+      case 'editing': return `Attempt ${e.attempt}: generating…`
+      case 'evaluating': return `Attempt ${e.attempt}: reviewing the result…`
+      case 'verdict': return e.pass || e.score >= 85
+        ? `Attempt ${e.attempt}: score ${Math.round(e.score)}/100 — passed`
+        : `Attempt ${e.attempt}: score ${Math.round(e.score)}/100 — ${e.issues.length > 0 ? e.issues.join('; ') : 'needs another pass'}`
+      case 'reviewFailed': return `Attempt ${e.attempt}: the review failed — continuing with the next attempt`
+      case 'refineFailed': return 'Prompt refinement failed — using your original prompt as-is'
+      case 'editFailed': return `Attempt ${e.attempt}: generation failed (${e.message}) — revising the prompt and continuing`
+      case 'best': return e.score >= 0 ? `Best result: attempt ${e.attempt} (score ${Math.round(e.score)}/100)` : 'Best result: the only attempt (unscored)'
+      default: return null
+    }
+  }
+
+  const runAgent = async () => {
+    if (!prompt.trim()) return
+    if (!isRunpodBrain && !apiKey) { toast.error('Agent mode needs your Venice API key', 'The agent brain is a Venice chat model.'); return }
+    if (isRunpodBrain && !runpodApiKey) { toast.error('Add your RunPod API key first', 'The RunPod chat brain runs on your own endpoint.'); return }
+    if (!agentModel) { toast.error('Pick an agent model first'); return }
+    if (!agentVision) { toast.error('That agent model cannot see images', 'Agent mode reviews the result visually, so pick a vision-capable chat model.'); return }
+    const size = DEFAULT_SIZE_MAP[Number(sizeIdx)]
+    const { w, h } = runpodSize(size.w, runpodAspect)
+    setAgentLog([])
+    setAgentRunning(true)
+    const ac = new AbortController()
+    agentAbortRef.current = ac
+    try {
+      const { attempts, bestAttempt, bestScore } = await runAgentGenerate({
+        agentModel,
+        agentProvider: isRunpodBrain ? 'runpod' : 'venice',
+        userPrompt: prompt.trim(),
+        images: [],
+        provider: 'runpod',
+        negativePrompt: negativePrompt.trim() || undefined,
+        runpodApiKey: runpodApiKey ?? undefined,
+        runpodEndpointId: runpodEndpointId ?? undefined,
+        runpodAutoManage,
+        runpodModel,
+        generateWidth: w,
+        generateHeight: h,
+        generateSteps: steps,
+        maxAttempts: agentMaxAttempts,
+        promptLimit,
+        signal: ac.signal,
+        onEvent: (e) => {
+          const line = formatAgentEvent(e)
+          if (line) setAgentLog((prev) => [...prev, line])
+        },
+        onResult: async (blob) => {
+          const url = await blobToDataUrl(blob)
+          // The winning attempt is reported once more at the end, so
+          // skip it when it is already in the gallery.
+          setImages((prev) => (prev.includes(url) ? prev : [url, ...prev]))
+        },
+      })
+      setAgentLog((prev) => [...prev, bestScore >= 0
+        ? `Done — showing attempt ${bestAttempt} (score ${Math.round(bestScore)}/100), the best of ${attempts}.`
+        : `Done — final result from attempt ${attempts}.`])
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        setAgentLog((prev) => [...prev, 'Stopped.'])
+      } else {
+        toast.fromError(err, 'Agent generate failed')
+      }
+    } finally {
+      setAgentRunning(false)
+      agentAbortRef.current = null
+    }
+  }
+
   const handleGenerate = () => {
     if (!prompt.trim()) return
+    if (isRunpod && agentEnabled) { void runAgent(); return }
     if (isRunpod) {
       if (!hasRunpodCredentials) return
       const size = DEFAULT_SIZE_MAP[Number(sizeIdx)]
@@ -390,9 +491,70 @@ export function ImageView() {
         <input type="range" min={1} max={4} value={variants} onChange={(e) => setVariants(Number(e.target.value))} className="w-full" />
       </div>
 
-      <PrimaryButton onClick={handleGenerate} disabled={!prompt.trim() || (isRunpod ? !hasRunpodCredentials : !apiKey)} loading={mutation.isPending || runpodMutation.isPending} size="lg">
-        {mutation.isPending || runpodMutation.isPending ? 'Generating…' : 'Generate'}
+      {isRunpod && (
+        <div className="border-t border-white/[0.06] pt-4 flex flex-col gap-3">
+          <div className="flex items-center justify-between">
+            <Label>Agent mode</Label>
+            <button
+              onClick={() => setAgentEnabled(!agentEnabled)}
+              aria-label="Toggle agent mode"
+              className={cn(
+                'w-8 h-[18px] rounded-full transition-colors relative shrink-0',
+                agentEnabled ? 'bg-white' : 'bg-white/[0.08]',
+              )}
+            >
+              <div className={cn(
+                'absolute top-[2px] w-[14px] h-[14px] rounded-full transition-all',
+                agentEnabled ? 'left-[16px] bg-black' : 'left-[2px] bg-white/30',
+              )} />
+            </button>
+          </div>
+          {agentEnabled && (
+            <>
+              <p className="text-[12px] text-white/30 leading-relaxed">A chat model refines your prompt, generates one image, then reviews it against your request. If it falls short, it generates again with a corrected prompt. Each attempt generates one image (Variants is ignored).</p>
+              <div>
+                <Label hint={agentModel && !agentVision ? 'needs vision' : undefined}>Agent model (chat)</Label>
+                <Select value={agentModel} onChange={setAgentModelChoice} options={agentModelOptions} searchable />
+              </div>
+              {agentModel && !agentVision && (
+                <p className="text-[12px] text-amber-300/80 leading-relaxed">This model cannot see images, so it cannot review results. Pick a vision-capable chat model.</p>
+              )}
+              {!isRunpodBrain && !apiKey && (
+                <p className="text-[12px] text-white/30 leading-relaxed">Agent mode uses your Venice API key for the chat model.</p>
+              )}
+              <div>
+                <Label hint="empty = 3">Max attempts</Label>
+                <input
+                  type="number"
+                  min={1}
+                  max={10}
+                  step={1}
+                  value={agentAttemptsInput}
+                  onChange={(e) => setAgentAttemptsInput(e.target.value)}
+                  placeholder="3"
+                  aria-label="Max attempts"
+                  className="w-full bg-white/[0.04] border border-white/[0.06] rounded-md px-2.5 py-1.5 text-[13px] text-white/85 outline-none focus:border-white/[0.2] placeholder:text-white/30"
+                />
+                <p className="text-[12px] text-white/30 mt-1.5 leading-relaxed">Leave empty to run up to 3 attempts (1–10).</p>
+              </div>
+            </>
+          )}
+        </div>
+      )}
+      {agentLog.length > 0 && (
+        <div className="rounded-lg border border-white/[0.06] bg-white/[0.02] px-3 py-2.5 flex flex-col gap-1.5">
+          {agentLog.map((line, i) => (
+            <p key={i} className="text-[12px] text-white/50 leading-relaxed break-words">{line}</p>
+          ))}
+        </div>
+      )}
+
+      <PrimaryButton onClick={handleGenerate} disabled={!prompt.trim() || (isRunpod ? !hasRunpodCredentials : !apiKey) || agentRunning} loading={mutation.isPending || runpodMutation.isPending || agentRunning} size="lg">
+        {agentRunning ? 'Agent running…' : mutation.isPending || runpodMutation.isPending ? 'Generating…' : isRunpod && agentEnabled ? 'Run Agent Generate' : 'Generate'}
       </PrimaryButton>
+      {agentRunning && (
+        <GhostButton onClick={() => agentAbortRef.current?.abort()}>Stop agent</GhostButton>
+      )}
       {(mutation.error || runpodMutation.error) && <ErrorText>{(mutation.error || runpodMutation.error)!.message}</ErrorText>}
     </>
   )

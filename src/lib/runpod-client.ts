@@ -121,78 +121,181 @@ export const RUNPOD_EDIT_MODELS: RunPodEditModel[] = [
   },
 ]
 
-/** An optional LoRA the user can stack on the qwen21 models. */
-export interface RunPodExtraLora {
-  value: string
-  label: string
-  /** Filename as it must exist in models/loras on the endpoint's volume. */
+/**
+ * Known LoRAs on the volume, used for suggestions and for the author's
+ * recommended sampling when "Auto" is selected. Any other file in
+ * models/loras can be added by name in the settings.
+ */
+export interface RunPodLoraPreset {
   file: string
+  label: string
   defaultStrength: number
-  /**
-   * The author's recommended sampler/scheduler, used on the non-Turbo
-   * model when this LoRA is on (Turbo keeps the sampler its distillation
-   * LoRA was made for).
-   */
   sampler?: string
   scheduler?: string
 }
 
-/**
- * LoRAs available on the volume for Qwen-Image 2.1 (see worker/README.md).
- * They are trained for 2.1 and are not applied to the Edit 2509/2511 graph.
- */
-export const RUNPOD_EXTRA_LORAS: RunPodExtraLora[] = [
+export const RUNPOD_LORA_PRESETS: RunPodLoraPreset[] = [
   {
     // "NSFW LORA | Qwen Image 2.1" v2.0 by TheseAlpacas (Civitai model
     // 2958918, version 3357315); author recommends 0.8, er_sde + beta.
-    value: 'thesealpacas-v2',
-    label: 'TheseAlpacas V2',
     file: 'NSFW_Qwen_by_TheseAlpacas_V2.safetensors',
+    label: 'TheseAlpacas V2',
     defaultStrength: 0.8,
     sampler: 'er_sde',
     scheduler: 'beta',
   },
 ]
 
-export interface ExtraLoraSetting { enabled: boolean; strength: number }
+/** A user-defined LoRA row (kept in this browser). */
+export interface CustomLora {
+  id: string
+  /** File name under models/loras on the volume (subfolders allowed). */
+  file: string
+  strength: number
+  enabled: boolean
+}
 
-const EXTRA_LORA_KEY = 'runpod-extra-loras'
+/** A LoRA as it goes into a workflow. */
+export interface ActiveLora {
+  file: string
+  strength: number
+  sampler?: string
+  scheduler?: string
+}
+
+const CUSTOM_LORA_KEY = 'runpod-custom-loras'
+/** Storage of the earlier fixed TheseAlpacas toggle, migrated once. */
+const LEGACY_EXTRA_LORA_KEY = 'runpod-extra-loras'
+export const LORA_STRENGTH_MIN = -2
+export const LORA_STRENGTH_MAX = 2
 
 function clampStrength(n: number): number {
-  return Math.min(2, Math.max(0, Math.round(n * 100) / 100))
+  if (!Number.isFinite(n)) return 1
+  return Math.min(LORA_STRENGTH_MAX, Math.max(LORA_STRENGTH_MIN, Math.round(n * 100) / 100))
 }
 
-/** The user's per-LoRA on/off and strength, kept in this browser. */
-export function getExtraLoraSettings(): Record<string, ExtraLoraSetting> {
-  let stored: Record<string, Partial<ExtraLoraSetting>> = {}
-  try { stored = JSON.parse(localStorage.getItem(EXTRA_LORA_KEY) ?? '{}') } catch { /* defaults */ }
-  const out: Record<string, ExtraLoraSetting> = {}
-  for (const l of RUNPOD_EXTRA_LORAS) {
-    const s = stored[l.value] ?? {}
-    out[l.value] = {
-      enabled: s.enabled === true,
-      strength: typeof s.strength === 'number' && Number.isFinite(s.strength) ? clampStrength(s.strength) : l.defaultStrength,
-    }
+/**
+ * Whether `file` is a usable LoRA name: a .safetensors file under
+ * models/loras, optionally in subfolders, with no absolute path or "..".
+ */
+export function isValidLoraFile(file: string): boolean {
+  const f = file.trim()
+  if (!/\.safetensors$/i.test(f)) return false
+  if (f.startsWith('/') || f.includes('\\')) return false
+  return f.split('/').every((part) => part !== '' && part !== '.' && part !== '..')
+}
+
+function newLoraId(): string {
+  return Math.random().toString(36).slice(2, 10)
+}
+
+/** A new enabled row; a known file starts at its recommended strength. */
+export function makeCustomLora(file = ''): CustomLora {
+  const preset = RUNPOD_LORA_PRESETS.find((p) => p.file === file)
+  return { id: newLoraId(), file, strength: clampStrength(preset?.defaultStrength ?? 1), enabled: true }
+}
+
+function normalizeLoras(list: unknown): CustomLora[] {
+  if (!Array.isArray(list)) return []
+  return list
+    .filter((r): r is Record<string, unknown> => typeof r === 'object' && r !== null)
+    .map((r) => ({
+      id: typeof r.id === 'string' && r.id ? r.id : newLoraId(),
+      file: typeof r.file === 'string' ? r.file : '',
+      strength: clampStrength(typeof r.strength === 'number' ? r.strength : 1),
+      enabled: r.enabled === true,
+    }))
+}
+
+/** The user's LoRA list. First use seeds it from the old fixed toggle. */
+export function getCustomLoras(): CustomLora[] {
+  try {
+    const raw = localStorage.getItem(CUSTOM_LORA_KEY)
+    if (raw !== null) return normalizeLoras(JSON.parse(raw))
+    const legacy = JSON.parse(localStorage.getItem(LEGACY_EXTRA_LORA_KEY) ?? '{}') as Record<string, { enabled?: boolean; strength?: number }>
+    const old = legacy['thesealpacas-v2'] ?? {}
+    const preset = RUNPOD_LORA_PRESETS[0]
+    const seeded: CustomLora[] = [{
+      ...makeCustomLora(preset.file),
+      enabled: old.enabled === true,
+      strength: clampStrength(typeof old.strength === 'number' ? old.strength : preset.defaultStrength),
+    }]
+    localStorage.setItem(CUSTOM_LORA_KEY, JSON.stringify(seeded))
+    return seeded
+  } catch {
+    return []
   }
-  return out
 }
 
-export function setExtraLoraSetting(value: string, patch: Partial<ExtraLoraSetting>): Record<string, ExtraLoraSetting> {
-  const all = getExtraLoraSettings()
-  if (!all[value]) return all
-  const next = { ...all[value], ...patch }
-  next.strength = clampStrength(next.strength)
-  all[value] = next
-  try { localStorage.setItem(EXTRA_LORA_KEY, JSON.stringify(all)) } catch { /* noop */ }
-  return all
+export function setCustomLoras(list: CustomLora[]): CustomLora[] {
+  const normalized = normalizeLoras(list)
+  try { localStorage.setItem(CUSTOM_LORA_KEY, JSON.stringify(normalized)) } catch { /* noop */ }
+  return normalized
 }
 
-/** Enabled extra LoRAs with their strengths, in catalogue order. */
-export function activeExtraLoras(): { lora: RunPodExtraLora; strength: number }[] {
-  const settings = getExtraLoraSettings()
-  return RUNPOD_EXTRA_LORAS
-    .filter((l) => settings[l.value]?.enabled && settings[l.value].strength > 0)
-    .map((l) => ({ lora: l, strength: settings[l.value].strength }))
+/** Enabled rows with a valid file and non-zero strength, in list order. */
+export function activeExtraLoras(): ActiveLora[] {
+  return getCustomLoras()
+    .filter((l) => l.enabled && l.strength !== 0 && isValidLoraFile(l.file))
+    .map((l) => {
+      const file = l.file.trim()
+      const preset = RUNPOD_LORA_PRESETS.find((p) => p.file === file)
+      return { file, strength: l.strength, sampler: preset?.sampler, scheduler: preset?.scheduler }
+    })
+}
+
+/** Sampler/scheduler names offered in the settings (ComfyUI KSampler). */
+export const RUNPOD_SAMPLERS = ['euler', 'euler_ancestral', 'er_sde', 'res_multistep', 'dpmpp_2m', 'dpmpp_2m_sde', 'dpmpp_sde', 'uni_pc', 'ddim', 'lcm']
+export const RUNPOD_SCHEDULERS = ['simple', 'beta', 'normal', 'karras', 'exponential', 'sgm_uniform', 'linear_quadratic', 'kl_optimal']
+
+/** Sampling overrides; 'auto' / null means the model or LoRA default. */
+export interface RunpodSampling {
+  sampler: string
+  scheduler: string
+  steps: number | null
+  cfg: number | null
+}
+
+const SAMPLING_KEY = 'runpod-sampling'
+export const AUTO_SAMPLING: RunpodSampling = { sampler: 'auto', scheduler: 'auto', steps: null, cfg: null }
+
+export function getRunpodSampling(): RunpodSampling {
+  try {
+    const s = JSON.parse(localStorage.getItem(SAMPLING_KEY) ?? '{}') as Partial<RunpodSampling>
+    return {
+      sampler: typeof s.sampler === 'string' && (s.sampler === 'auto' || RUNPOD_SAMPLERS.includes(s.sampler)) ? s.sampler : 'auto',
+      scheduler: typeof s.scheduler === 'string' && (s.scheduler === 'auto' || RUNPOD_SCHEDULERS.includes(s.scheduler)) ? s.scheduler : 'auto',
+      steps: typeof s.steps === 'number' && s.steps >= 1 && s.steps <= 100 ? Math.round(s.steps) : null,
+      cfg: typeof s.cfg === 'number' && s.cfg >= 0 && s.cfg <= 20 ? Math.round(s.cfg * 10) / 10 : null,
+    }
+  } catch {
+    return { ...AUTO_SAMPLING }
+  }
+}
+
+export function setRunpodSampling(next: RunpodSampling): RunpodSampling {
+  try { localStorage.setItem(SAMPLING_KEY, JSON.stringify(next)) } catch { /* noop */ }
+  return getRunpodSampling()
+}
+
+/**
+ * Final sampler, scheduler, steps and cfg for a job. Auto keeps the Turbo
+ * model on euler/simple; on the 35-step models it follows the first enabled
+ * preset LoRA's recommendation, else euler/simple. Explicit choices win.
+ */
+export function resolveSampling(
+  model: RunPodEditModel,
+  loras: ActiveLora[],
+  sampling: RunpodSampling,
+  defaultSteps: number,
+): { sampler: string; scheduler: string; steps: number; cfg: number } {
+  const recommended = model.lora ? undefined : loras.find((l) => l.sampler)
+  return {
+    sampler: sampling.sampler !== 'auto' ? sampling.sampler : recommended?.sampler ?? 'euler',
+    scheduler: sampling.scheduler !== 'auto' ? sampling.scheduler : recommended?.scheduler ?? 'simple',
+    steps: sampling.steps ?? defaultSteps,
+    cfg: sampling.cfg ?? model.cfg ?? 5,
+  }
 }
 
 export interface RunPodEditRequest {
@@ -237,7 +340,8 @@ export function buildQwen21Workflow(
   prompt: string,
   imageNames: string[],
   model: RunPodEditModel,
-  extraLoras: { lora: RunPodExtraLora; strength: number }[] = [],
+  extraLoras: ActiveLora[] = [],
+  sampling: RunpodSampling = AUTO_SAMPLING,
 ): Workflow {
   const wf: Workflow = {
     '1': { class_type: 'UNETLoader', inputs: { unet_name: model.unet, weight_dtype: 'default' } },
@@ -249,15 +353,13 @@ export function buildQwen21Workflow(
     wf['2'] = { class_type: 'LoraLoaderModelOnly', inputs: { model: modelRef, lora_name: model.lora, strength_model: 1 } }
     modelRef = ['2', 0]
   }
-  // Extra LoRAs chain after the Turbo LoRA (node ids 5, 6, …).
-  extraLoras.forEach(({ lora, strength }, i) => {
-    const id = String(5 + i)
-    wf[id] = { class_type: 'LoraLoaderModelOnly', inputs: { model: modelRef, lora_name: lora.file, strength_model: strength } }
+  // User LoRAs chain after the Turbo LoRA (node ids 100, 101, …, clear
+  // of the fixed graph's ids).
+  extraLoras.forEach(({ file, strength }, i) => {
+    const id = String(100 + i)
+    wf[id] = { class_type: 'LoraLoaderModelOnly', inputs: { model: modelRef, lora_name: file, strength_model: strength } }
     modelRef = [id, 0]
   })
-  // Turbo keeps euler/simple; otherwise follow the first enabled LoRA's
-  // recommended sampler, if it names one.
-  const recommended = model.lora ? undefined : extraLoras.find((e) => e.lora.sampler)?.lora
   const encodeInputs: Record<string, unknown> = {
     clip: ['3', 0],
     vae: ['4', 0],
@@ -299,10 +401,10 @@ export function buildQwen21Workflow(
     inputs: {
       model: ['33', 0],
       seed: Math.floor(Math.random() * 2 ** 31),
-      steps: model.steps ?? 35,
-      cfg: model.cfg ?? 5,
-      sampler_name: recommended?.sampler ?? 'euler',
-      scheduler: recommended?.scheduler ?? 'simple',
+      ...(() => {
+        const r = resolveSampling(model, extraLoras, sampling, model.steps ?? 35)
+        return { steps: r.steps, cfg: r.cfg, sampler_name: r.sampler, scheduler: r.scheduler }
+      })(),
       positive: ['20', 0],
       negative: ['20', 1],
       latent_image: ['20', 2],
@@ -332,7 +434,8 @@ export function buildQwen21GenerateWorkflow(
   height: number,
   batchSize: number,
   steps: number,
-  extraLoras: { lora: RunPodExtraLora; strength: number }[] = [],
+  extraLoras: ActiveLora[] = [],
+  sampling: RunpodSampling = AUTO_SAMPLING,
 ): Workflow {
   const wf: Workflow = {
     '1': { class_type: 'UNETLoader', inputs: { unet_name: model.unet, weight_dtype: 'default' } },
@@ -344,15 +447,13 @@ export function buildQwen21GenerateWorkflow(
     wf['2'] = { class_type: 'LoraLoaderModelOnly', inputs: { model: modelRef, lora_name: model.lora, strength_model: 1 } }
     modelRef = ['2', 0]
   }
-  // Extra LoRAs chain after the Turbo LoRA (node ids 5, 6, …).
-  extraLoras.forEach(({ lora, strength }, i) => {
-    const id = String(5 + i)
-    wf[id] = { class_type: 'LoraLoaderModelOnly', inputs: { model: modelRef, lora_name: lora.file, strength_model: strength } }
+  // User LoRAs chain after the Turbo LoRA (node ids 100, 101, …, clear
+  // of the fixed graph's ids).
+  extraLoras.forEach(({ file, strength }, i) => {
+    const id = String(100 + i)
+    wf[id] = { class_type: 'LoraLoaderModelOnly', inputs: { model: modelRef, lora_name: file, strength_model: strength } }
     modelRef = [id, 0]
   })
-  // Turbo keeps euler/simple; otherwise follow the first enabled LoRA's
-  // recommended sampler, if it names one.
-  const recommended = model.lora ? undefined : extraLoras.find((e) => e.lora.sampler)?.lora
   wf['20'] = {
     class_type: 'TextEncodeQwenImage21',
     inputs: { clip: ['3', 0], vae: ['4', 0], prompt, negative_prompt: negativePrompt, resolution: 1024 },
@@ -367,10 +468,12 @@ export function buildQwen21GenerateWorkflow(
     inputs: {
       model: ['33', 0],
       seed: Math.floor(Math.random() * 2 ** 31),
-      steps,
-      cfg: model.cfg ?? 5,
-      sampler_name: recommended?.sampler ?? 'euler',
-      scheduler: recommended?.scheduler ?? 'simple',
+      ...(() => {
+        // The Generate tab's own steps control is the default here; an
+        // explicit steps override in the sampling settings still wins.
+        const r = resolveSampling(model, extraLoras, sampling, steps)
+        return { steps: r.steps, cfg: r.cfg, sampler_name: r.sampler, scheduler: r.scheduler }
+      })(),
       positive: ['20', 0],
       negative: ['20', 1],
       latent_image: ['30', 0],
@@ -744,7 +847,7 @@ export async function runpodEdit(req: RunPodEditRequest): Promise<Blob> {
   const shrunk = await Promise.all(images.map((img) => shrinkForRunpod(img)))
   const uploads = shrunk.map((img, i) => dataUrlParts(img, i))
   const imageNames = uploads.map((u) => u.name)
-  const workflow = buildQwen21Workflow(prompt, imageNames, model, activeExtraLoras())
+  const workflow = buildQwen21Workflow(prompt, imageNames, model, activeExtraLoras(), getRunpodSampling())
   const blobs = await runJob(apiKey, endpointId, workflow, uploads, 'edit')
   return blobs[0]
 }
@@ -768,6 +871,7 @@ export async function runpodGenerate(req: RunPodGenerateRequest): Promise<Blob[]
     Math.max(1, Math.min(4, variants)),
     steps,
     activeExtraLoras(),
+    getRunpodSampling(),
   )
   return runJob(apiKey, endpointId, workflow, [], 'generate')
 }

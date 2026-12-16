@@ -8,6 +8,7 @@ import { cleanupStaleManagedEndpoint, deleteManagedEndpoint, getManagedIdleMinut
 import { useAuthStore } from '../../stores/auth-store'
 import { runAgentGenerate, type AgentEvent } from '../../lib/prompt-agent'
 import { RUNPOD_CHAT_MODEL_LABEL, RUNPOD_CHAT_MODEL_VALUE } from '../../lib/runpod-chat'
+import { RunpodLoraSettings } from './runpod-lora-settings'
 import { cn } from '../../lib/utils'
 import { Select } from '../ui/select'
 import { Label, TextArea, PrimaryButton, GhostButton, PillGroup, ErrorText, ExamplePrompts } from '../ui/shared'
@@ -339,6 +340,7 @@ export function ImageView() {
       {isRunpod && (
         <>
           <div><Label>Model</Label><Select value={runpodModel} onChange={handleRunpodModelChange} options={RUNPOD_GENERATE_MODELS} searchable /></div>
+          <RunpodLoraSettings isTurbo={Boolean(RUNPOD_GENERATE_MODELS.find((m) => m.value === runpodModel)?.lora)} />
           <div className="flex items-center justify-between">
             <Label>Auto-manage endpoint</Label>
             <button

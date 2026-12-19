@@ -57,7 +57,19 @@ Network Volume（`RUNPOD_VOLUME_ID`、EU-RO-1）に、下のフォルダとフ�
 
 **追加 LoRA（任意、2.1 用）**
 
-アプリの RunPod 設定で 2.1 のモデルを選ぶと、オン／オフと強さを選べます（`RUNPOD_EXTRA_LORAS`）。Edit 2509 / 2511 には適用されません。
+アプリの RunPod 設定（Edit・Generate 共通）の「LoRAs」で、**ファイル名を入れて自由に追加**できます。行ごとにオン／オフと強さ（-2〜2）を設定でき、複数を上から順に重ねがけします。設定はブラウザに保存されます。
+
+LoRA を追加する手順：
+
+1. ファイル（`.safetensors`、Qwen-Image 2.1 用）を Network Volume の `models/loras/` に置く（サブフォルダも可）。
+   ボリュームを付けた一時的な CPU Pod を作り、`wget -O /workspace/models/loras/<名前>.safetensors <URL>` で保存してから Pod を削除する、など。
+2. アプリの「+ Add LoRA」で、そのファイル名（`models/loras/` からの相対パス）を入力する。
+3. 強さは作者の推奨値から始め、0.1〜0.2 ずつ調整する。
+
+「Sampling」では Sampler / Scheduler / Steps / CFG を上書きできます（空欄・Auto はモデルの既定値。下の表の LoRA が有効なら、その推奨サンプラー）。
+2.1 以外（Flux・SDXL・Qwen-Image 初代など）用の LoRA は効きません。ファイル名が違うとジョブがエラーになります。
+
+既知の LoRA（入力候補に出ます。`RUNPOD_LORA_PRESETS`）：
 
 | フォルダ | ファイル名 | 内容 |
 |---|---|---|

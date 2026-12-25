@@ -664,7 +664,12 @@ export async function createRunpodEndpoint(apiKey: string): Promise<string> {
       name: 'openvenice-comfyui',
       templateId: RUNPOD_TEMPLATE_ID,
       scaling: { type: 'QUEUE_DELAY', queueDelay: 4 },
-      workers: { min: 0, max: 1, idleTimeout: 60 },
+      // max 2: with a single data center, a second worker slot lets the
+      // scaler pick up another free GPU instead of queueing behind one.
+      // Idle slots cost nothing since min stays 0.
+      workers: { min: 0, max: 2, idleTimeout: 60 },
+      // FlashBoot keeps a recently stopped worker warm for fast restarts (free).
+      flashboot: 'FLASHBOOT',
       // The worker image uses a CUDA 13 (cu130) torch build, which needs a
       // host driver >= 580; older hosts would fail CUDA init at startup.
       gpu: { pools: RUNPOD_GPU_POOLS, count: 1, minCudaVersion: RUNPOD_MIN_CUDA },
